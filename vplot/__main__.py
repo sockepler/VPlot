@@ -1,5 +1,5 @@
 """Allow running VPlot with `python -m vplot`."""
 
-from .viewer import main
+from .cli import main
 
-main()
+raise SystemExit(main())

@@ -5,43 +5,27 @@ Features: SI-prefix axes, editable labels, CJK legend, split/merge subplots,
           zoom back/forward, SVG/PDF/EPS/PNG export.
 """
 
+from dataclasses import replace
+from typing import Optional
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
 from collections import defaultdict
 
 import numpy as np
-import matplotlib
-
-matplotlib.use("TkAgg")
-import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
-from matplotlib.ticker import Formatter
+from matplotlib.lines import Line2D
 
-from .parsers import load_file, WaveformData, infer_unit, get_label
-
-# ── CJK / Japanese font ───────────────────────────────────────────
-# Priority: broad-coverage fonts first so Simplified Chinese + Japanese both render.
-# Microsoft YaHei covers Simplified Chinese + Japanese kanji; Yu Gothic covers Japanese.
-_CJK_PRIORITY = [
-    "Microsoft YaHei",     # Simplified Chinese + Japanese kanji (Windows standard)
-    "Noto Sans CJK SC",    # Google's full CJK coverage
-    "SimHei",              # Simplified Chinese
-    "Yu Gothic",           # Japanese (limited Simplified Chinese coverage)
-    "Meiryo",              # Japanese
-    "BIZ UDGothic",        # Japanese
-    "MS Gothic",           # Japanese
-]
-_all_font_names = {f.name for f in fm.fontManager.ttflist}
-_cjk_available = [f for f in _CJK_PRIORITY if f in _all_font_names]
-if _cjk_available:
-    # Build a fallback chain: our CJK fonts first, then the default Latin fallback
-    matplotlib.rcParams["font.sans-serif"] = _cjk_available + ["DejaVu Sans", "Arial"]
-    matplotlib.rcParams["font.family"] = "sans-serif"
-matplotlib.rcParams["axes.unicode_minus"] = False
-matplotlib.rcParams["svg.fonttype"] = "path"
+from .export_dialog import ExportDialog
+from .parsers import load_file, WaveformData
+from .plotting import (
+    LEGEND_LOCATIONS, PALETTE_CHOICES, SI_PREFIXES, LogDataError, PlotStyle, PlotView,
+    default_groups, export_waveforms, figure_minus, group_signals, render_waveforms,
+    apply_plot_style, refresh_axis_labels, si_format, signal_color,
+    signal_indices, valid_limits,
+)
 
 # ── Light academic theme ──────────────────────────────────────────
 THEME = {
@@ -52,35 +36,10 @@ THEME = {
     "accent":     "#1565C0",
     "accent2":    "#C62828",
     "border":     "#C8C8C8",
-    "plot_bg":    "#FFFFFF",
-    "grid":       "#E0E0E0",
     "toolbar_bg": "#DCDCDC",
     "range_bg":   "#E8E8E8",
     "entry_bg":   "#FFFFFF",
 }
-
-SIGNAL_COLORS = [
-    "#0072BD", "#D95319", "#EDB120", "#7E2F8E",
-    "#77AC30", "#4DBEEE", "#A2142F", "#005C1A",
-    "#8B4513", "#4B0082", "#E64A19", "#00695C",
-]
-LINE_STYLES = ["-", "--", "-.", ":", (0,(3,1,1,1)), (0,(5,2))]
-
-SI_PREFIXES = [
-    (1e-15,"f"),(1e-12,"p"),(1e-9,"n"),(1e-6,"u"),
-    (1e-3,"m"),(1,""),(1e3,"k"),(1e6,"M"),(1e9,"G"),
-]
-
-
-def si_format(value: float, unit: str = "") -> str:
-    if value == 0:
-        return f"0 {unit}"
-    av = abs(value)
-    for scale, prefix in SI_PREFIXES:
-        if av < scale * 1000:
-            return f"{value/scale:.4g} {prefix}{unit}"
-    return f"{value:.4g} {unit}"
-
 
 def _parse_float(s: str):
     """Parse user-entered float, supporting SI suffixes (1n, 2.5u, 3M …)."""
@@ -90,31 +49,6 @@ def _parse_float(s: str):
     if s and s[-1] in suffix_map:
         return float(s[:-1]) * suffix_map[s[-1]]
     return float(s)
-
-
-def _best_si(vmin, vmax):
-    """Return (scale, prefix) that best covers the range [vmin, vmax]."""
-    max_abs = max(abs(vmin), abs(vmax))
-    if max_abs == 0:
-        return 1.0, ""
-    for s, p in SI_PREFIXES:
-        if max_abs < s * 1000:
-            return s, p
-    return 1.0, ""
-
-
-class SIAxisFormatter(Formatter):
-    """Divide every tick by a single *scale* — axis shows plain numbers only."""
-    def __init__(self, scale=1.0):
-        self.scale = scale
-
-    def __call__(self, value, pos=None):
-        num = value / self.scale
-        if num == 0:
-            return "0"
-        if abs(num - round(num)) < max(abs(num) * 1e-9, 1e-12):
-            return f"{int(round(num))}"
-        return f"{num:.4g}"
 
 
 def _si_range_str(value: float) -> str:
@@ -137,10 +71,9 @@ class WaveformViewer(tk.Tk):
         self.geometry("1500x920")
         self.minsize(1000, 640)
 
-        self.data: WaveformData | None = None
+        self.data: Optional[WaveformData] = None
         self.checked_signals: dict[str, tk.BooleanVar] = {}
-        self.signal_color_map: dict[str, str] = {}
-        self.signal_style_map: dict[str, str] = {}
+        self._signal_indices: dict[str, int] = {}
         self._label_vars: dict[str, tk.StringVar] = {}
 
         # subplot grouping (Virtuoso-style split/merge)
@@ -149,9 +82,9 @@ class WaveformViewer(tk.Tk):
 
         # axis label overrides
         self._xlabel_var  = tk.StringVar(value="time [s]")
-        self._ylabel_vars: dict[int, tk.StringVar] = {}   # gid → label
-        self._xlabel_manual = False          # user has manually edited X label
-        self._ylabel_manual: dict[int, bool] = {}  # gid → user edited Y label
+        self._manual_xlabel: Optional[str] = None
+        self._manual_ylabels: dict[int, str] = {}
+        self._view = PlotView({}, {})
 
         # range toolbar vars
         self._xmin_var = tk.StringVar()
@@ -168,11 +101,19 @@ class WaveformViewer(tk.Tk):
         self._use_lstyles = tk.BooleanVar(value=False)
         self._show_grid   = True
         self._show_legend = True
+        self._box_frame = tk.BooleanVar(value=True)
+        self._minor_ticks = tk.BooleanVar(value=False)
+        self._font_family = tk.StringVar(value="Sans")
+        self._legend_frame = tk.BooleanVar(value=True)
+        self._legend_location = tk.StringVar(value="Upper right")
+        self._logx = tk.BooleanVar(value=False)
+        self._logy = tk.BooleanVar(value=False)
+        self._palette = tk.StringVar(value="Default")
 
         self.mode = "navigate"
         self.cursor_markers: list[dict] = []
         self.crosshair_lines: list = []
-        self.axes: list[plt.Axes] = []
+        self.axes: list[Axes] = []
         self.recent_files: list[str] = []
 
         self._apply_theme()
@@ -200,13 +141,13 @@ class WaveformViewer(tk.Tk):
         s.configure("Toolbar.TFrame",  background=THEME["toolbar_bg"])
         s.configure("Range.TFrame",    background=THEME["range_bg"])
         s.configure("Toolbar.TButton", background=THEME["toolbar_bg"],
-                    foreground=THEME["fg"], padding=(10,5), borderwidth=0)
+                    foreground=THEME["fg"], padding=(10,5), borderwidth=0, width=0)
         s.map("Toolbar.TButton",
               background=[("active",THEME["border"])], relief=[("active","flat")])
         s.configure("Active.Toolbar.TButton",
                     background=THEME["accent"], foreground="white")
         s.configure("Range.TButton",  background=THEME["range_bg"],
-                    foreground=THEME["fg"], padding=(6,3), borderwidth=1)
+                    foreground=THEME["fg"], padding=(6,3), borderwidth=1, width=0)
         s.map("Range.TButton", background=[("active",THEME["border"])])
         s.configure("Panel.TFrame",    background=THEME["bg2"])
         s.configure("Panel.TLabel",    background=THEME["bg2"], foreground=THEME["fg"])
@@ -228,8 +169,8 @@ class WaveformViewer(tk.Tk):
         self._build_plot_area(main)
         self._build_toolbar()
         self._build_range_toolbar()
-        main.pack(fill=tk.BOTH, expand=True)
         self._build_status_bar()
+        main.pack(fill=tk.BOTH, expand=True)
 
     # ── Menu ───────────────────────────────────────────────────────
     def _build_menu(self):
@@ -315,70 +256,82 @@ class WaveformViewer(tk.Tk):
                          insertbackground=THEME["fg"])
             return e
 
+        xbar = ttk.Frame(rt, style="Range.TFrame")
+        ybar = ttk.Frame(rt, style="Range.TFrame")
+        xbar.grid(row=0, column=0, sticky="w")
+        ybar.grid(row=0, column=1, sticky="w")
+
         # ── X ──────────────────────────────────────────────────────
-        ttk.Label(rt, text=" X label:", style="RangeStatus.TLabel").pack(
+        ttk.Label(xbar, text=" X label:", style="RangeStatus.TLabel").pack(
             side=tk.LEFT, padx=(8,2), pady=3)
-        self._xlabel_entry = _entry(rt, self._xlabel_var, w=14)
+        self._xlabel_entry = _entry(xbar, self._xlabel_var, w=14)
         self._xlabel_entry.pack(side=tk.LEFT, padx=2, pady=3)
         self._xlabel_entry.bind("<Return>",   lambda e: self._apply_xlabel())
         self._xlabel_entry.bind("<FocusOut>", lambda e: self._apply_xlabel())
 
-        ttk.Separator(rt, orient=tk.VERTICAL).pack(
+        ttk.Separator(xbar, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=6, pady=4)
 
-        ttk.Label(rt, text="X range:", style="RangeStatus.TLabel").pack(
+        ttk.Label(xbar, text="X range:", style="RangeStatus.TLabel").pack(
             side=tk.LEFT, padx=(2,2), pady=3)
-        self._xmin_entry = _entry(rt, self._xmin_var)
+        self._xmin_entry = _entry(xbar, self._xmin_var)
         self._xmin_entry.pack(side=tk.LEFT, padx=2, pady=3)
-        ttk.Label(rt, text="~", style="RangeStatus.TLabel").pack(side=tk.LEFT)
-        self._xmax_entry = _entry(rt, self._xmax_var)
+        ttk.Label(xbar, text="~", style="RangeStatus.TLabel").pack(side=tk.LEFT)
+        self._xmax_entry = _entry(xbar, self._xmax_var)
         self._xmax_entry.pack(side=tk.LEFT, padx=2, pady=3)
-        ttk.Button(rt, text="Apply", style="Range.TButton",
+        ttk.Button(xbar, text="Apply", style="Range.TButton",
                    command=self._apply_xrange).pack(side=tk.LEFT, padx=2)
-        ttk.Button(rt, text="Auto",  style="Range.TButton",
+        ttk.Button(xbar, text="Auto",  style="Range.TButton",
                    command=self._auto_xrange).pack(side=tk.LEFT, padx=2)
         for e in (self._xmin_entry, self._xmax_entry):
             e.bind("<Return>", lambda ev: self._apply_xrange())
 
-        ttk.Separator(rt, orient=tk.VERTICAL).pack(
+        ttk.Separator(xbar, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=8, pady=4)
 
         # ── Y ──────────────────────────────────────────────────────
-        ttk.Label(rt, text="Y label:", style="RangeStatus.TLabel").pack(
+        ttk.Label(ybar, text=" Y label:", style="RangeStatus.TLabel").pack(
             side=tk.LEFT, padx=(2,2), pady=3)
         self._ylabel_active_var = tk.StringVar(value="[V]")
-        self._ylabel_entry = _entry(rt, self._ylabel_active_var, w=10)
+        self._ylabel_entry = _entry(ybar, self._ylabel_active_var, w=10)
         self._ylabel_entry.pack(side=tk.LEFT, padx=2, pady=3)
         self._ylabel_entry.bind("<Return>",   lambda e: self._apply_ylabel())
         self._ylabel_entry.bind("<FocusOut>", lambda e: self._apply_ylabel())
 
-        ttk.Separator(rt, orient=tk.VERTICAL).pack(
+        ttk.Separator(ybar, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=4, pady=4)
 
-        ttk.Label(rt, text="Y range:", style="RangeStatus.TLabel").pack(
+        ttk.Label(ybar, text="Y range:", style="RangeStatus.TLabel").pack(
             side=tk.LEFT, padx=(2,2), pady=3)
-        self._ymin_entry = _entry(rt, self._ymin_var)
+        self._ymin_entry = _entry(ybar, self._ymin_var)
         self._ymin_entry.pack(side=tk.LEFT, padx=2, pady=3)
-        ttk.Label(rt, text="~", style="RangeStatus.TLabel").pack(side=tk.LEFT)
-        self._ymax_entry = _entry(rt, self._ymax_var)
+        ttk.Label(ybar, text="~", style="RangeStatus.TLabel").pack(side=tk.LEFT)
+        self._ymax_entry = _entry(ybar, self._ymax_var)
         self._ymax_entry.pack(side=tk.LEFT, padx=2, pady=3)
-        ttk.Button(rt, text="Apply", style="Range.TButton",
+        ttk.Button(ybar, text="Apply", style="Range.TButton",
                    command=self._apply_yrange).pack(side=tk.LEFT, padx=2)
-        ttk.Button(rt, text="Auto",  style="Range.TButton",
+        ttk.Button(ybar, text="Auto",  style="Range.TButton",
                    command=self._auto_yrange).pack(side=tk.LEFT, padx=2)
         for e in (self._ymin_entry, self._ymax_entry):
             e.bind("<Return>", lambda ev: self._apply_yrange())
 
         # subplot indicator with prev/next
-        ttk.Separator(rt, orient=tk.VERTICAL).pack(
+        ttk.Separator(ybar, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=6, pady=4)
-        ttk.Button(rt, text="◄", style="Range.TButton",
+        ttk.Button(ybar, text="◄", style="Range.TButton",
                    command=self._prev_subplot).pack(side=tk.LEFT, padx=1)
-        self._subplot_label = ttk.Label(rt, text="—", style="RangeStatus.TLabel",
+        self._subplot_label = ttk.Label(ybar, text="—", style="RangeStatus.TLabel",
                                         width=7, anchor="center")
         self._subplot_label.pack(side=tk.LEFT)
-        ttk.Button(rt, text="►", style="Range.TButton",
+        ttk.Button(ybar, text="►", style="Range.TButton",
                    command=self._next_subplot).pack(side=tk.LEFT, padx=1)
+
+        def arrange(event):
+            row = int(event.width < xbar.winfo_reqwidth() + ybar.winfo_reqwidth())
+            if ybar.grid_info()["row"] != row:
+                ybar.grid_configure(row=row, column=1 - row)
+
+        rt.bind("<Configure>", arrange)
 
     # ── Signal panel ───────────────────────────────────────────────
     def _build_signal_panel(self, parent):
@@ -388,8 +341,10 @@ class WaveformViewer(tk.Tk):
         ttk.Label(panel, text="SIGNALS", style="Title.TLabel").pack(
             fill=tk.X, padx=10, pady=(10,4))
 
-        sig_cv = tk.Canvas(panel, bg=THEME["bg2"], highlightthickness=0, width=240)
-        sig_sb = ttk.Scrollbar(panel, orient=tk.VERTICAL, command=sig_cv.yview)
+        signals = ttk.Frame(panel, style="Panel.TFrame")
+        signals.pack(fill=tk.BOTH, expand=True)
+        sig_cv = tk.Canvas(signals, bg=THEME["bg2"], highlightthickness=0, width=240, height=1)
+        sig_sb = ttk.Scrollbar(signals, orient=tk.VERTICAL, command=sig_cv.yview)
         self._signal_inner = ttk.Frame(sig_cv, style="Panel.TFrame")
         self._signal_inner.bind(
             "<Configure>",
@@ -434,12 +389,12 @@ class WaveformViewer(tk.Tk):
                  bg=THEME["bg2"], fg=THEME["fg"], troughcolor=THEME["border"],
                  highlightthickness=0, relief="flat",
                  command=lambda v: (self._fs_lbl.configure(text=str(int(float(v)))),
-                                    self._replot())
+                                    self._update_style())
                  ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
 
         r2 = ttk.Frame(sf, style="Panel.TFrame"); r2.pack(fill=tk.X, pady=2)
         ttk.Checkbutton(r2, text="Bold font", variable=self._font_bold,
-                        command=self._replot, style="TCheckbutton").pack(side=tk.LEFT)
+                        command=self._update_style, style="TCheckbutton").pack(side=tk.LEFT)
 
         r3 = ttk.Frame(sf, style="Panel.TFrame"); r3.pack(fill=tk.X, pady=2)
         ttk.Label(r3, text="Line width:", style="PanelDim.TLabel", width=10).pack(side=tk.LEFT)
@@ -450,13 +405,39 @@ class WaveformViewer(tk.Tk):
                  bg=THEME["bg2"], fg=THEME["fg"], troughcolor=THEME["border"],
                  highlightthickness=0, relief="flat",
                  command=lambda v: (self._lw_lbl.configure(text=f"{float(v):.1f}"),
-                                    self._replot())
+                                    self._update_style())
                  ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
 
         r4 = ttk.Frame(sf, style="Panel.TFrame"); r4.pack(fill=tk.X, pady=2)
-        ttk.Checkbutton(r4, text="Vary line styles (B&W)",
+        ttk.Checkbutton(r4, text="B&W line styles",
                         variable=self._use_lstyles,
-                        command=self._replot, style="TCheckbutton").pack(side=tk.LEFT)
+                        command=self._update_style, style="TCheckbutton").pack(side=tk.LEFT)
+
+        def checks(*settings):
+            row = ttk.Frame(sf, style="Panel.TFrame")
+            row.pack(fill=tk.X, pady=2)
+            for label, variable, command in settings:
+                ttk.Checkbutton(row, text=label, variable=variable, command=command).pack(
+                    side=tk.LEFT, padx=(0, 7))
+
+        def choices(label, variable, values, command):
+            row = ttk.Frame(sf, style="Panel.TFrame")
+            row.pack(fill=tk.X, pady=2)
+            ttk.Label(row, text=label, style="PanelDim.TLabel", width=10).pack(side=tk.LEFT)
+            combo = ttk.Combobox(row, textvariable=variable, values=values,
+                                 state="readonly", width=13)
+            combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            combo.bind("<<ComboboxSelected>>", lambda event: command())
+
+        checks(("Box frame", self._box_frame, self._update_style),
+               ("Minor ticks", self._minor_ticks, self._update_style))
+        checks(("Log X", self._logx, self._change_scale),
+               ("Log Y", self._logy, self._change_scale))
+        checks(("Legend frame", self._legend_frame, self._update_style))
+        choices("Font", self._font_family, ("Sans", "Serif"), self._update_style)
+        choices("Legend", self._legend_location,
+                tuple(loc.capitalize() for loc in LEGEND_LOCATIONS), self._update_style)
+        choices("Palette", self._palette, tuple(PALETTE_CHOICES), self._change_palette)
 
     # ── Plot area ──────────────────────────────────────────────────
     def _build_plot_area(self, parent):
@@ -466,11 +447,21 @@ class WaveformViewer(tk.Tk):
         self.fig.subplots_adjust(left=0.09, right=0.97, top=0.96,
                                   bottom=0.08, hspace=0.30)
         self.canvas = FigureCanvasTkAgg(self.fig, master=pf)
-        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        widget = self.canvas.get_tk_widget()
+        widget.pack(fill=tk.BOTH, expand=True)
+        widget.bind("<Map>", lambda event: widget.after_idle(self._sync_canvas_size), add="+")
         self._hidden_tb_frame = ttk.Frame(pf)
         self.nav_toolbar = NavigationToolbar2Tk(self.canvas, self._hidden_tb_frame)
         self.canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
         self.canvas.mpl_connect("button_press_event", self._on_click)
+
+    def _sync_canvas_size(self):
+        # The Tk backend can change DPI while mapping a canvas that already fills its pane.
+        # Synchronize the buffer if Tk kept the pane size and did not send another resize.
+        widget = self.canvas.get_tk_widget()
+        size = widget.winfo_width(), widget.winfo_height()
+        if size != self.canvas.get_width_height(physical=True):
+            widget.event_generate("<Configure>", width=size[0], height=size[1])
 
     def _build_status_bar(self):
         sb = ttk.Frame(self, style="Toolbar.TFrame")
@@ -488,206 +479,132 @@ class WaveformViewer(tk.Tk):
                        ("CSV","*.csv"),("VCSV","*.vcsv"),("PSF","*.psf"),
                        ("Text","*.txt *.dat *.tsv"),("All","*.*")],
         )
-        if not fp: return
+        if fp:
+            self.open_path(fp)
+
+    def open_path(self, fp):
         try:
             self.data = load_file(fp)
-        except Exception as e:
-            messagebox.showerror("Parse Error", str(e)); return
+        except Exception as exc:
+            messagebox.showerror("Parse Error", str(exc), parent=self)
+            return
         self._file_label.configure(text=f"  {Path(fp).name}")
         self.title(f"VPlot — {Path(fp).name}")
         self._assign_default_groups()
-        self._init_axis_label_vars()
+        self._manual_xlabel = None
+        self._manual_ylabels.clear()
+        self._active_ax_idx = 0
+        self.selected_measure_signal = None
         self._populate_signals()
-        self._replot()
+        self._replot(preserve_zoom=False)
         if fp not in self.recent_files:
             self.recent_files = ([fp] + self.recent_files)[:10]
 
     def _export(self, fmt: str):
-        if not self.data:
-            messagebox.showwarning("No Data", "Load a file first."); return
+        if not self.axes:
+            messagebox.showwarning("No Plot", "Load a file and select signals first.", parent=self)
+            return
+        style = self._plot_style()
+        options = ExportDialog(self, fmt, self.fig.get_size_inches(), len(self.axes), style).result
+        if options is None:
+            return
         ext = f".{fmt}"
         fp = filedialog.asksaveasfilename(
-            defaultextension=ext,
-            filetypes=[(fmt.upper(), f"*{ext}"),("All","*.*")],
+            parent=self, defaultextension=ext,
+            filetypes=[(fmt.upper(), f"*{ext}"), ("All", "*.*")],
             initialfile=f"waveform{ext}",
         )
-        if not fp: return
-        kw: dict = dict(facecolor="white", edgecolor="none", bbox_inches="tight")
-        if fmt == "png": kw["dpi"] = 300
-        self.fig.savefig(fp, **kw)
+        if not fp:
+            return
+        try:
+            export_style = replace(style, font_size=options.pop("font_size"),
+                                   line_width=options.pop("line_width"))
+            export_waveforms(fp, self.data, self._plot_view(), export_style, fmt=fmt, **options)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Export Error", str(exc), parent=self)
+            return
         self._status_label.configure(text=f"Exported: {Path(fp).name}")
 
     # ── Group / subplot management ─────────────────────────────────
     def _assign_default_groups(self):
         """Group signals by unit (like initial Virtuoso layout)."""
         if not self.data: return
-        unit_to_gid: dict[str, int] = {}
-        self._signal_group.clear()
-        gid = 0
-        for name in self.data.signals:
-            unit = self.data.signal_units.get(name, "")
-            if unit not in unit_to_gid:
-                unit_to_gid[unit] = gid; gid += 1
-            self._signal_group[name] = unit_to_gid[unit]
-        self._next_gid = gid
+        self._signal_group = default_groups(self.data)
+        self._next_gid = len(set(self._signal_group.values()))
 
     def _split_signal(self, name: str):
         """Give the signal its own subplot (Virtuoso 'New Subwindow')."""
         new_gid = self._next_gid
         self._signal_group[name] = new_gid
         self._next_gid += 1
-        # create a proper ylabel var for the new group
-        if self.data:
-            unit = self.data.signal_units.get(name, "")
-            lbl = f"[{unit}]" if unit else "Value"
-            self._ylabel_vars[new_gid] = tk.StringVar(value=lbl)
+        self._populate_signals_keep()
         self._replot()
 
     def _merge_signal(self, name: str, target_gid: int):
         """Move a signal into an existing group."""
         self._signal_group[name] = target_gid
+        self._populate_signals_keep()
         self._replot()
 
     def _reset_groups(self):
         self._assign_default_groups()
+        self._signal_group = {
+            name: gid for name, gid in self._signal_group.items() if name in self.checked_signals
+        }
+        gids = set(self._signal_group.values())
+        self._manual_ylabels = {
+            gid: label for gid, label in self._manual_ylabels.items() if gid in gids
+        }
+        self._populate_signals_keep()
         self._replot()
 
     def _delete_signal(self, name: str):
         """Remove a signal from the view (Virtuoso-style delete)."""
-        if name in self.checked_signals:
-            self.checked_signals[name].set(False)
-        # remove from data so it doesn't show in the panel
-        if name in self.checked_signals:
-            del self.checked_signals[name]
-        if name in self._signal_group:
-            del self._signal_group[name]
-        if name in self.signal_color_map:
-            del self.signal_color_map[name]
-        if name in self.signal_style_map:
-            del self.signal_style_map[name]
-        if name in self._label_vars:
-            del self._label_vars[name]
-        # rebuild signal panel and replot
+        self.checked_signals.pop(name, None)
+        self._signal_group.pop(name, None)
+        self._label_vars.pop(name, None)
         self._populate_signals_keep()
         self._replot()
 
+    def _populate_signals(self):
+        self.checked_signals.clear()
+        self._label_vars.clear()
+        groups = group_signals(self._signal_group, self.data.signals)
+        self._signal_indices = signal_indices(groups)
+        self._populate_signals_keep()
+
     def _populate_signals_keep(self):
-        """Rebuild signal panel keeping only the signals still in checked_signals."""
-        for w in self._signal_inner.winfo_children():
-            w.destroy()
+        """Rebuild signal rows while retaining selections and edited labels."""
+        for widget in self._signal_inner.winfo_children():
+            widget.destroy()
         if not self.data:
             return
 
-        by_group: dict[int, list[str]] = defaultdict(list)
-        for name in self.data.signals:
-            if name in self.checked_signals or name in self._signal_group:
-                by_group[self._signal_group.get(name, 0)].append(name)
-
-        ci = 0
-        for gid in sorted(by_group):
-            names = by_group[gid]
-            if not names:
-                continue
+        style = self._plot_style()
+        groups = group_signals(self._signal_group, self._signal_group)
+        for gid, names in groups.items():
             unit = self.data.signal_units.get(names[0], "")
             header = f"── Subplot {gid+1}  [{unit}]" if unit else f"── Subplot {gid+1}"
-            ttk.Label(self._signal_inner, text=header,
-                      style="PanelDim.TLabel").pack(
+            ttk.Label(self._signal_inner, text=header, style="PanelDim.TLabel").pack(
                 fill=tk.X, pady=(8, 2), padx=6)
             for name in names:
-                if name not in self._signal_group:
-                    continue
-                color = self.signal_color_map.get(
-                    name, SIGNAL_COLORS[ci % len(SIGNAL_COLORS)])
-                self._make_signal_row(name, color)
-                ci += 1
+                self._make_signal_row(name, signal_color(style, self._signal_indices[name]))
 
         ttk.Label(self._signal_inner,
                   text="  ✎ Double-click label to edit\n  ⊞ Right-click to split/merge",
                   style="PanelDim.TLabel",
                   font=("Segoe UI", 8, "italic")).pack(pady=(6, 2), padx=6)
 
-    # ── Axis label vars ────────────────────────────────────────────
-    def _init_axis_label_vars(self):
-        if not self.data: return
-        # Reset manual-edit flags on new file load
-        self._xlabel_manual = False
-        self._ylabel_manual = {}
-        # X label
-        xu = self.data.x_unit
-        xl = self.data.x_label
-        self._xlabel_var.set(f"{xl} [{xu}]")
-        # Y labels per group (default: unit)
-        gid_to_unit: dict[int, str] = {}
-        for name, gid in self._signal_group.items():
-            if gid not in gid_to_unit:
-                gid_to_unit[gid] = self.data.signal_units.get(name, "")
-        self._ylabel_vars = {}
-        for gid, unit in gid_to_unit.items():
-            lbl = f"[{unit}]" if unit else "Value"
-            self._ylabel_vars[gid] = tk.StringVar(value=lbl)
-        # update range toolbar Y entry
-        if 0 in self._ylabel_vars:
-            self._ylabel_active_var.set(self._ylabel_vars[0].get())
-
     def _apply_xlabel(self):
-        """Apply user-edited X label and mark it as manually set."""
-        self._xlabel_manual = True
-        self._replot()
+        if self.axes and self._xlabel_var.get() != self.axes[-1].get_xlabel():
+            self._manual_xlabel = self._xlabel_var.get()
+            self._update_style()
 
     def _apply_ylabel(self):
-        """Write the active Y label entry back to the active subplot's var."""
-        if not self.axes or self._active_ax_idx >= len(self.axes): return
-        new_lbl = self._ylabel_active_var.get()
-        # find which gid corresponds to the active axis
-        active_groups = self._active_groups()
-        if self._active_ax_idx < len(active_groups):
-            gid = active_groups[self._active_ax_idx]
-            if gid in self._ylabel_vars:
-                self._ylabel_vars[gid].set(new_lbl)
-            self._ylabel_manual[gid] = True
-        self._replot()
-
-    def _active_groups(self) -> list[int]:
-        """Return sorted list of group ids that have at least one visible signal."""
-        gids: set[int] = set()
-        for name, var in self.checked_signals.items():
-            if var.get():
-                gids.add(self._signal_group.get(name, 0))
-        return sorted(gids)
-
-    # ── Populate signal panel ──────────────────────────────────────
-    def _populate_signals(self):
-        for w in self._signal_inner.winfo_children(): w.destroy()
-        self.checked_signals.clear()
-        self.signal_color_map.clear()
-        self.signal_style_map.clear()
-        self._label_vars.clear()
-        if not self.data: return
-
-        # Sort by group then name
-        by_group: dict[int, list[str]] = defaultdict(list)
-        for name in self.data.signals:
-            by_group[self._signal_group.get(name, 0)].append(name)
-
-        ci = 0
-        for gid in sorted(by_group):
-            unit = self.data.signal_units.get(by_group[gid][0], "")
-            header = f"── Subplot {gid+1}  [{unit}]" if unit else f"── Subplot {gid+1}"
-            ttk.Label(self._signal_inner, text=header,
-                      style="PanelDim.TLabel").pack(
-                fill=tk.X, pady=(8,2), padx=6)
-            for name in by_group[gid]:
-                color  = SIGNAL_COLORS[ci % len(SIGNAL_COLORS)]
-                lstyle = LINE_STYLES[ci % len(LINE_STYLES)]
-                self.signal_color_map[name] = color
-                self.signal_style_map[name] = lstyle
-                self._make_signal_row(name, color)
-                ci += 1
-
-        ttk.Label(self._signal_inner,
-                  text="  ✎ Double-click label to edit\n  ⊞ Right-click to split/merge",
-                  style="PanelDim.TLabel",
-                  font=("Segoe UI",8,"italic")).pack(pady=(6,2), padx=6)
+        if self.axes and self._ylabel_active_var.get() != self.axes[self._active_ax_idx].get_ylabel():
+            gid = list(self._view.groups)[self._active_ax_idx]
+            self._manual_ylabels[gid] = self._ylabel_active_var.get()
+            self._update_style()
 
     def _make_signal_row(self, name: str, color: str):
         frame = ttk.Frame(self._signal_inner, style="Panel.TFrame")
@@ -739,7 +656,7 @@ class WaveformViewer(tk.Tk):
             if self.data: self.data.signal_labels[name] = sv.get()
             entry.pack_forget()
             lbl_widget.pack(side=tk.LEFT, fill=tk.X, expand=True)
-            self._replot()
+            self._update_style()
         def _cancel(ev=None):
             entry.pack_forget()
             lbl_widget.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -799,214 +716,116 @@ class WaveformViewer(tk.Tk):
         self._update_measurements()
 
     # ── Plotting ───────────────────────────────────────────────────
-    def _replot(self):
-        if not self.data: return
+    def _plot_style(self):
+        return PlotStyle(
+            box=self._box_frame.get(), minor=self._minor_ticks.get(),
+            font=self._font_family.get().lower(), font_size=self._font_size.get(),
+            bold=self._font_bold.get(), line_width=self._line_width.get(),
+            line_styles=self._use_lstyles.get(), palette=PALETTE_CHOICES[self._palette.get()],
+            grid=self._show_grid, legend=self._show_legend, legend_frame=self._legend_frame.get(),
+            legend_location=self._legend_location.get().lower(),
+            logx=self._logx.get(), logy=self._logy.get(),
+        )
 
-        # ── Save current view limits so style changes don't reset zoom ──
-        _saved_xlim = self.axes[0].get_xlim() if self.axes else None
-        _saved_ylims: dict[int, tuple] = {}
-        if self.axes:
-            old_active = self._active_groups()
-            for i, gid in enumerate(old_active):
-                if i < len(self.axes):
-                    _saved_ylims[gid] = self.axes[i].get_ylim()
+    def _plot_view(self, preserve_zoom=True):
+        visible = (name for name, checked in self.checked_signals.items() if checked.get())
+        return PlotView(
+            groups=group_signals(self._signal_group, visible),
+            signal_indices=self._signal_indices,
+            labels={name: variable.get() for name, variable in self._label_vars.items()},
+            xlabel=self._manual_xlabel, ylabels=self._manual_ylabels.copy(),
+            xlim=self.axes[0].get_xlim() if self.axes and preserve_zoom else None,
+            ylims={gid: ax.get_ylim() for gid, ax in zip(self._view.groups, self.axes)}
+            if preserve_zoom else {},
+        )
 
-        self.fig.clear()
-        self.axes.clear()
+    def _replot(self, preserve_zoom=True, reject_invalid_scale=False):
+        if not self.data:
+            return
+        view, style = self._plot_view(preserve_zoom), self._plot_style()
+        errors = []
+        while True:
+            try:
+                axes = render_waveforms(self.fig, self.data, view, style)
+                break
+            except LogDataError as exc:
+                errors.append(str(exc))
+                if reject_invalid_scale:
+                    self._logx.set(self._drawn_style.logx)
+                    self._logy.set(self._drawn_style.logy)
+                    self._status_label.configure(text=str(exc))
+                    return
+                var = self._logx if exc.axis == "x" else self._logy
+                var.set(False)
+                style = replace(style, **{f"log{exc.axis}": False})
+        old_groups = list(self._view.groups)
+        active_gid = old_groups[self._active_ax_idx] if self._active_ax_idx < len(old_groups) else None
+        new_groups = list(view.groups)
+        self._active_ax_idx = new_groups.index(active_gid) if active_gid in new_groups else 0
+        self.axes, self._view, self._drawn_style = axes, view, style
         self.cursor_markers.clear()
         self.crosshair_lines.clear()
-        self._y_base_units: dict[int, str] = {}
-
-        # group checked signals by their assigned group id
-        active_groups: dict[int, list[str]] = defaultdict(list)
-        for name, var in self.checked_signals.items():
-            if var.get():
-                active_groups[self._signal_group.get(name,0)].append(name)
-        if not active_groups:
-            self.canvas.draw_idle(); return
-
-        fsize  = self._font_size.get()
-        fwt    = "bold" if self._font_bold.get() else "normal"
-        lwidth = self._line_width.get()
-        use_ls = self._use_lstyles.get()
-        sorted_gids = sorted(active_groups.keys())
-        n = len(sorted_gids)
-
-        for idx, gid in enumerate(sorted_gids):
-            ax = (self.fig.add_subplot(n,1,idx+1) if idx == 0
-                  else self.fig.add_subplot(n,1,idx+1, sharex=self.axes[0]))
-
-            ax.set_facecolor("white")
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
-            for sp in ("left","bottom"):
-                ax.spines[sp].set_color("#444444")
-                ax.spines[sp].set_linewidth(0.8)
-            ax.tick_params(axis="both", colors="#333333", labelsize=fsize-1,
-                           direction="in", length=4, width=0.7)
-
-            if self._show_grid:
-                ax.grid(True, color=THEME["grid"], linewidth=0.5,
-                        linestyle="--", alpha=0.8, zorder=0)
-                ax.set_axisbelow(True)
-
-            for name in active_groups[gid]:
-                color  = self.signal_color_map.get(name, SIGNAL_COLORS[0])
-                ls     = self.signal_style_map.get(name,"-") if use_ls else "-"
-                x, y   = self.data.x_data, self.data.signals[name]
-                ml     = min(len(x), len(y))
-                dlabel = (self._label_vars[name].get()
-                          if name in self._label_vars
-                          else get_label(self.data, name))
-                ax.plot(x[:ml], y[:ml], color=color, linewidth=lwidth,
-                        linestyle=ls, label=dlabel, antialiased=True, zorder=2)
-
-            # Y axis: unified SI scale — ticks show plain numbers, prefix in label
-            base_unit = self.data.signal_units.get(
-                active_groups[gid][0], "") if active_groups[gid] else ""
-            self._y_base_units[gid] = base_unit
-            ymin, ymax = ax.get_ylim()
-            y_scale, y_prefix = _best_si(ymin, ymax)
-            ax.yaxis.set_major_formatter(SIAxisFormatter(y_scale))
-            ylabel_text = f"[{y_prefix}{base_unit}]" if base_unit else "Value"
-            if gid in self._ylabel_vars:
-                self._ylabel_vars[gid].set(ylabel_text)
-            ax.set_ylabel(ylabel_text, fontsize=fsize, fontweight=fwt,
-                          color="#222222", labelpad=6)
-
-            if self._show_legend and active_groups[gid]:
-                leg = ax.legend(loc="upper right", fontsize=fsize, frameon=True,
-                                framealpha=0.92, facecolor="white",
-                                edgecolor="#AAAAAA", handlelength=2.2,
-                                handleheight=1.0, handletextpad=0.5,
-                                borderpad=0.5, labelspacing=0.35)
-                for txt in leg.get_texts():
-                    txt.set_color("#1A1A1A"); txt.set_fontweight(fwt)
-                leg.get_frame().set_linewidth(0.6)
-                for h in leg.legend_handles:
-                    try: h.set_linewidth(max(lwidth, 2.0))
-                    except AttributeError: pass
-
-            # Show X tick labels on every subplot (IEEE multi-panel style)
-            ax.tick_params(labelbottom=True)
-            self.axes.append(ax)
-
-        # X axis: unified SI scale — ticks show plain numbers, prefix in label
+        self.nav_toolbar.update()
         if self.axes:
-            xmin, xmax = self.axes[0].get_xlim()
-            x_scale, x_prefix = _best_si(xmin, xmax)
+            self._push_view()
             for ax in self.axes:
-                ax.xaxis.set_major_formatter(SIAxisFormatter(x_scale))
-            if self._xlabel_manual:
-                xlabel = self._xlabel_var.get()
-            else:
-                xlabel = f"{self.data.x_label} [{x_prefix}{self.data.x_unit}]"
-                self._xlabel_var.set(xlabel)
-            self.axes[-1].set_xlabel(xlabel, fontsize=fsize, fontweight=fwt,
-                                     color="#222222", labelpad=6)
-
-        # ── Restore saved view limits ──
-        if _saved_xlim and self.axes:
-            self._range_updating = True
-            for ax in self.axes:
-                ax.set_xlim(_saved_xlim)
-            new_active = self._active_groups()
-            for i, gid in enumerate(new_active):
-                if gid in _saved_ylims and i < len(self.axes):
-                    self.axes[i].set_ylim(_saved_ylims[gid])
-            self._range_updating = False
-
-        # connect xlim_changed to update range toolbar
-        if self.axes:
-            self.axes[0].callbacks.connect(
-                "xlim_changed", self._on_xlim_changed)
-            for ax in self.axes:
-                ax.callbacks.connect("ylim_changed", self._on_ylim_changed)
-
+                ax.callbacks.connect("xlim_changed", self._on_limits_changed)
+                ax.callbacks.connect("ylim_changed", self._on_limits_changed)
         self.canvas.draw_idle()
         self._update_range_display()
         self._update_measurements()
         self._update_subplot_indicator()
+        if errors:
+            self._status_label.configure(text="  ".join(errors))
+
+    def _change_scale(self):
+        self._replot(reject_invalid_scale=True)
+
+    def _change_palette(self):
+        self._populate_signals_keep()
+        self._update_style()
+
+    def _update_style(self):
+        if not self.axes:
+            return
+        self._view = self._plot_view()
+        self._drawn_style = self._plot_style()
+        apply_plot_style(self.axes, self.data, self._view, self._drawn_style)
+        self._update_range_display()
+        self._update_measurements()
+        self.canvas.draw_idle()
 
     # ── Range toolbar logic ────────────────────────────────────────
-    def _on_xlim_changed(self, ax):
-        if not self._range_updating:
-            self._range_updating = True
-            xmin, xmax = ax.get_xlim()
-            self._xmin_var.set(_si_range_str(xmin))
-            self._xmax_var.set(_si_range_str(xmax))
-            # Update X SI prefix / label dynamically on zoom
-            self._refresh_x_si()
+    def _on_limits_changed(self, ax):
+        if self._range_updating:
+            return
+        self._range_updating = True
+        try:
+            refresh_axis_labels(self.axes, self.data, self._view, self._drawn_style)
+            self._update_range_display()
+        finally:
             self._range_updating = False
 
-    def _on_ylim_changed(self, ax):
-        if not self._range_updating:
-            if ax in self.axes:
-                idx = self.axes.index(ax)
-                self._refresh_y_si(idx)
-                if idx == self._active_ax_idx:
-                    self._update_yrange_display()
-
     def _update_range_display(self):
-        if not self.axes: return
+        if not self.axes:
+            for variable in (self._xmin_var, self._xmax_var, self._ymin_var, self._ymax_var,
+                             self._xlabel_var, self._ylabel_active_var):
+                variable.set("")
+            return
         xmin, xmax = self.axes[0].get_xlim()
         self._xmin_var.set(_si_range_str(xmin))
         self._xmax_var.set(_si_range_str(xmax))
+        self._xlabel_var.set(self.axes[-1].get_xlabel())
         self._update_yrange_display()
 
     def _update_yrange_display(self):
-        if not self.axes or self._active_ax_idx >= len(self.axes): return
+        if not self.axes:
+            return
         ax = self.axes[self._active_ax_idx]
         ymin, ymax = ax.get_ylim()
         self._ymin_var.set(_si_range_str(ymin))
         self._ymax_var.set(_si_range_str(ymax))
-        # sync Y label entry
-        active_gids = self._active_groups()
-        if self._active_ax_idx < len(active_gids):
-            gid = active_gids[self._active_ax_idx]
-            if gid in self._ylabel_vars:
-                self._ylabel_active_var.set(self._ylabel_vars[gid].get())
-
-    def _refresh_x_si(self):
-        """Recompute SI prefix for X axis after zoom and update label."""
-        if not self.axes or not self.data:
-            return
-        xmin, xmax = self.axes[0].get_xlim()
-        scale, prefix = _best_si(xmin, xmax)
-        for ax in self.axes:
-            ax.xaxis.set_major_formatter(SIAxisFormatter(scale))
-        if self._xlabel_manual:
-            xlabel = self._xlabel_var.get()
-        else:
-            xlabel = f"{self.data.x_label} [{prefix}{self.data.x_unit}]"
-            self._xlabel_var.set(xlabel)
-        fsize = self._font_size.get()
-        fwt = "bold" if self._font_bold.get() else "normal"
-        self.axes[-1].set_xlabel(xlabel, fontsize=fsize, fontweight=fwt,
-                                  color="#222222", labelpad=6)
-
-    def _refresh_y_si(self, ax_idx):
-        """Recompute SI prefix for Y axis *ax_idx* after zoom and update label."""
-        if not self.axes or ax_idx >= len(self.axes) or not self.data:
-            return
-        ax = self.axes[ax_idx]
-        ymin, ymax = ax.get_ylim()
-        scale, prefix = _best_si(ymin, ymax)
-        ax.yaxis.set_major_formatter(SIAxisFormatter(scale))
-        active_gids = self._active_groups()
-        if ax_idx < len(active_gids):
-            gid = active_gids[ax_idx]
-            if self._ylabel_manual.get(gid, False):
-                ylabel = self._ylabel_vars[gid].get() if gid in self._ylabel_vars else "Value"
-            else:
-                base_unit = self._y_base_units.get(gid, "")
-                ylabel = f"[{prefix}{base_unit}]" if base_unit else "Value"
-                if gid in self._ylabel_vars:
-                    self._ylabel_vars[gid].set(ylabel)
-            fsize = self._font_size.get()
-            fwt = "bold" if self._font_bold.get() else "normal"
-            ax.set_ylabel(ylabel, fontsize=fsize, fontweight=fwt,
-                          color="#222222", labelpad=6)
+        self._ylabel_active_var.set(ax.get_ylabel())
 
     def _push_view(self):
         """Save current view to matplotlib's nav stack so Back/Fwd work."""
@@ -1014,40 +833,36 @@ class WaveformViewer(tk.Tk):
             self.nav_toolbar.push_current()
 
     def _apply_xrange(self):
-        if not self.axes: return
-        try:
-            xmin = _parse_float(self._xmin_var.get())
-            xmax = _parse_float(self._xmax_var.get())
-            if xmin >= xmax: raise ValueError
-        except (ValueError, TypeError):
-            self._status_label.configure(text="Invalid X range")
-            return
-        self._range_updating = True
-        for ax in self.axes:
-            ax.set_xlim(xmin, xmax)
-        self._push_view()
-        self.canvas.draw_idle()
-        self._range_updating = False
+        if self.axes:
+            self._apply_range("x", self.axes[0], self._xmin_var, self._xmax_var)
 
     def _apply_yrange(self):
-        if not self.axes or self._active_ax_idx >= len(self.axes): return
+        if self.axes:
+            self._apply_range("y", self.axes[self._active_ax_idx], self._ymin_var, self._ymax_var)
+
+    def _apply_range(self, axis, ax, low_var, high_var):
+        logarithmic = (ax.get_xscale() if axis == "x" else ax.get_yscale()) == "log"
         try:
-            ymin = _parse_float(self._ymin_var.get())
-            ymax = _parse_float(self._ymax_var.get())
-            if ymin >= ymax: raise ValueError
-        except (ValueError, TypeError):
-            self._status_label.configure(text="Invalid Y range")
+            limits = (_parse_float(low_var.get()), _parse_float(high_var.get()))
+            if not valid_limits(limits, logarithmic):
+                raise ValueError
+        except ValueError:
+            detail = " (log limits must be positive)" if logarithmic else ""
+            self._status_label.configure(text=f"Invalid {axis.upper()} range{detail}")
             return
-        self._range_updating = True
-        self.axes[self._active_ax_idx].set_ylim(ymin, ymax)
+        if axis == "x":
+            ax.set_xlim(limits)
+        else:
+            ax.set_ylim(limits)
         self._push_view()
+        self._update_measurements()
         self.canvas.draw_idle()
-        self._range_updating = False
 
     def _auto_xrange(self):
         if not self.axes: return
         self.axes[0].autoscale(axis="x")
         self._push_view()
+        self._update_measurements()
         self.canvas.draw_idle()
 
     def _auto_yrange(self):
@@ -1077,12 +892,16 @@ class WaveformViewer(tk.Tk):
 
     # ── Navigation ─────────────────────────────────────────────────
     def _toggle_grid(self):
-        self._show_grid = not self._show_grid; self._replot()
+        self._show_grid = not self._show_grid
+        self._update_style()
     def _toggle_legend(self):
-        self._show_legend = not self._show_legend; self._replot()
+        self._show_legend = not self._show_legend
+        self._update_style()
     def _auto_scale(self):
-        for ax in self.axes: ax.autoscale()
+        for ax in self.axes:
+            ax.autoscale()
         self._push_view()
+        self._update_measurements()
         self.canvas.draw_idle()
 
     def _set_mode(self, mode: str):
@@ -1092,23 +911,27 @@ class WaveformViewer(tk.Tk):
                           if m == mode else "Toolbar.TButton")
         if not hasattr(self, "nav_toolbar"): return
         tb_mode = getattr(self.nav_toolbar, "mode", "")
-        if mode == "pan":
+        if mode == "pan" and tb_mode != "pan/zoom":
             self.nav_toolbar.pan()
-        elif mode == "zoom":
+        elif mode == "zoom" and tb_mode != "zoom rect":
             self.nav_toolbar.zoom()
-        elif mode in ("navigate","cursor"):
-            if tb_mode == "pan/zoom":   self.nav_toolbar.pan()
-            elif tb_mode == "zoom rect": self.nav_toolbar.zoom()
+        elif mode in ("navigate", "cursor"):
+            if tb_mode == "pan/zoom":
+                self.nav_toolbar.pan()
+            elif tb_mode == "zoom rect":
+                self.nav_toolbar.zoom()
         if hasattr(self,"_status_label"):
             self._status_label.configure(text=f"Mode: {mode.capitalize()}")
 
     def _nav_back(self):
         self.nav_toolbar.back()
         self._update_range_display()
+        self._update_measurements()
 
     def _nav_forward(self):
         self.nav_toolbar.forward()
         self._update_range_display()
+        self._update_measurements()
 
     # ── Mouse events ───────────────────────────────────────────────
     def _on_mouse_move(self, event):
@@ -1124,7 +947,7 @@ class WaveformViewer(tk.Tk):
         xstr = si_format(event.xdata, self.data.x_unit) if event.xdata is not None else "--"
         ystr = f"{event.ydata:.5g}" if event.ydata is not None else "--"
         self._cursor_label.configure(text=f"x = {xstr}    y = {ystr}")
-        if self.mode == "cursor":
+        if self.mode == "cursor" and event.xdata is not None and event.ydata is not None:
             self._draw_crosshair(event)
 
     def _draw_crosshair(self, event):
@@ -1133,18 +956,20 @@ class WaveformViewer(tk.Tk):
             except ValueError: pass
         self.crosshair_lines.clear()
         for ax in self.axes:
-            vl = ax.axvline(x=event.xdata, color="#888888",
-                            linewidth=0.7, alpha=0.8, linestyle="--")
-            hl = ax.axhline(y=event.ydata if event.inaxes==ax else 0,
-                            color="#888888", linewidth=0.7, alpha=0.6,
-                            linestyle="--")
-            if event.inaxes != ax: hl.set_visible(False)
-            self.crosshair_lines.extend([vl, hl])
+            vl = Line2D([event.xdata] * 2, [0, 1], transform=ax.get_xaxis_transform(),
+                        color="#888888", linewidth=0.7, alpha=0.8, linestyle="--")
+            ax.add_artist(vl)
+            self.crosshair_lines.append(vl)
+        ax = event.inaxes
+        hl = Line2D([0, 1], [event.ydata] * 2, transform=ax.get_yaxis_transform(),
+                    color="#888888", linewidth=0.7, alpha=0.6, linestyle="--")
+        ax.add_artist(hl)
+        self.crosshair_lines.append(hl)
         self.canvas.draw_idle()
 
     def _on_click(self, event):
         if self.mode != "cursor" or not event.inaxes or not self.data: return
-        if event.button != 1: return
+        if event.button != 1 or event.xdata is None or event.ydata is None: return
         if len(self.cursor_markers) >= 2:
             for m in self.cursor_markers:
                 for art in m["artists"]:
@@ -1153,15 +978,17 @@ class WaveformViewer(tk.Tk):
             self.cursor_markers.clear()
         marker = {"x":event.xdata,"y":event.ydata,"ax":event.inaxes,"artists":[]}
         for ax in self.axes:
-            vl = ax.axvline(x=event.xdata, color=THEME["accent2"],
-                            linewidth=1.0, linestyle="--", alpha=0.9)
+            vl = Line2D([event.xdata] * 2, [0, 1], transform=ax.get_xaxis_transform(),
+                        color=THEME["accent2"], linewidth=1.0, linestyle="--", alpha=0.9)
+            ax.add_artist(vl)
             marker["artists"].append(vl)
-        fsize = self._font_size.get()
+        font = self.axes[-1].xaxis.label.get_fontproperties()
+        number, space, unit = si_format(event.xdata, self.data.x_unit).partition(" ")
         ann = event.inaxes.annotate(
-            si_format(event.xdata, self.data.x_unit),
+            number.replace("-", figure_minus(font)) + space + unit,
             xy=(event.xdata, event.ydata),
             xytext=(8,12), textcoords="offset points",
-            fontsize=fsize, color=THEME["accent2"],
+            fontproperties=font, color=THEME["accent2"],
             bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
                       edgecolor=THEME["accent2"], alpha=0.9))
         marker["artists"].append(ann)
@@ -1169,43 +996,49 @@ class WaveformViewer(tk.Tk):
         if len(self.cursor_markers) == 2:
             dx = self.cursor_markers[1]["x"] - self.cursor_markers[0]["x"]
             dy = self.cursor_markers[1]["y"] - self.cursor_markers[0]["y"]
-            freq = 1.0/abs(dx) if dx else float("inf")
-            self._status_label.configure(
-                text=(f"Δx={si_format(dx,self.data.x_unit)}   "
-                      f"Δy={dy:.4g}   1/Δx={si_format(freq,'Hz')}"))
+            status = f"Δx={si_format(dx, self.data.x_unit)}   Δy={dy:.4g}"
+            if self.data.x_unit == "s":
+                freq = 1.0 / abs(dx) if dx else float("inf")
+                status += f"   1/Δx={si_format(freq, 'Hz')}"
+            self._status_label.configure(text=status)
         self.canvas.draw_idle()
 
     # ── Measurements ───────────────────────────────────────────────
     def _update_measurements(self):
-        if not self.data or not self.axes: return
-        sig = getattr(self, "selected_measure_signal", None)
-        if not sig or sig not in self.data.signals:
-            checked = [n for n,v in self.checked_signals.items() if v.get()]
-            sig = checked[0] if checked else None
-        if not sig:
-            for l in self._measure_labels.values(): l.configure(text="--")
+        if not self.data or not self.axes:
+            for label in self._measure_labels.values():
+                label.configure(text="--")
             return
-        y = self.data.signals[sig]; x = self.data.x_data
-        ml = min(len(x),len(y)); x,y = x[:ml],y[:ml]
-        if self.axes:
-            xlim = self.axes[0].get_xlim()
-            mask = (x>=xlim[0])&(x<=xlim[1])
-            if np.any(mask): x,y = x[mask],y[mask]
-        unit = self.data.signal_units.get(sig,"")
-        y_min,y_max = np.nanmin(y),np.nanmax(y)
-        y_rms = np.sqrt(np.nanmean(y**2))
-        y_mean = np.nanmean(y)
+        sig = getattr(self, "selected_measure_signal", None)
+        if sig not in self.checked_signals or not self.checked_signals[sig].get():
+            sig = next(name for name, checked in self.checked_signals.items() if checked.get())
+        y, x = self.data.signals[sig], self.data.x_data
+        length = min(len(x), len(y))
+        x, y = x[:length], y[:length]
+        xmin, xmax = self.axes[0].get_xlim()
+        valid = np.isfinite(x) & np.isfinite(y) & (x >= xmin) & (x <= xmax)
+        if self._drawn_style.logy:
+            valid &= y > 0
+        if not np.any(valid):
+            for label in self._measure_labels.values():
+                label.configure(text="--")
+            return
+        x, y = x[valid], y[valid]
+        unit = self.data.signal_units.get(sig, "")
+        y_min, y_max = np.min(y), np.max(y)
+        y_rms = np.sqrt(np.mean(y**2))
+        y_mean = np.mean(y)
         freq_str = "--"
-        if len(y)>4:
-            try:
-                dx = np.mean(np.diff(x))
-                if dx>0:
-                    mag = np.abs(np.fft.rfft(y-y_mean))
-                    if len(mag)>1:
-                        freqs = np.fft.rfftfreq(len(y),d=dx)
-                        peak = np.argmax(mag[1:])+1
-                        freq_str = si_format(freqs[peak],"Hz")
-            except Exception: pass
+        if self.data.x_unit == "s" and len(y) > 4:
+            steps = np.diff(x)
+            dx = np.mean(steps)
+            if np.all(steps > 0):
+                samples = y
+                if not np.allclose(steps, dx, rtol=1e-3, atol=0):
+                    samples = np.interp(np.linspace(x[0], x[-1], len(x)), x, y)
+                mag = np.abs(np.fft.rfft(samples - np.mean(samples)))
+                peak = np.argmax(mag[1:]) + 1
+                freq_str = si_format(np.fft.rfftfreq(len(samples), d=dx)[peak], "Hz")
         dlbl = self._label_vars[sig].get() if sig in self._label_vars else sig
         self._measure_labels["Signal"].configure(text=dlbl)
         self._measure_labels["Min"].configure(text=si_format(y_min,unit))
@@ -1216,12 +1049,14 @@ class WaveformViewer(tk.Tk):
         self._measure_labels["Freq"].configure(text=freq_str)
 
     def _on_close(self):
-        plt.close("all"); self.destroy()
+        self.destroy()
 
 
-def main():
-    app = WaveformViewer()
-    app.mainloop()
+def main(argv=None):
+    # Keep existing launchers that import vplot.viewer:main working.
+    from .cli import main as cli_main
+
+    return cli_main(argv)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

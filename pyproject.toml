@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vplot"
-version = "1.1.0"
+version = "1.2.0"
 description = "Analog circuit waveform viewer with IEEE-style SI-prefix formatting"
 readme = "README.md"
 license = {text = "MIT"}
@@ -16,10 +16,10 @@ dependencies = [
 ]
 
 [project.scripts]
-vp = "vplot.viewer:main"
+vp = "vplot.cli:main"
 
 [project.gui-scripts]
-vplot = "vplot.viewer:main"
+vplot = "vplot.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["vplot*"]

@@ -13,9 +13,10 @@ Built for circuit designers who need to quickly inspect simulation results from 
 - **Delete signals** — right-click to remove individual signals from the view (Virtuoso-style)
 - **Editable labels** — double-click legend labels to rename; edit axis labels from the toolbar
 - **Zoom back / forward** — navigate through your zoom history with Back/Fwd buttons
-- **Cursor measurements** — click two points to see Δx, Δy, frequency
-- **Publication export** — PNG (300 dpi), PDF, SVG, EPS — ready for papers
-- **Style control** — font size, line width, bold, B&W line styles, grid toggle (zoom preserved on style changes)
+- **Cursor measurements** — click two points to see Δx and Δy, plus reciprocal frequency for time-domain data
+- **Publication export** — PNG, PDF, SVG and EPS with IEEE column widths, custom sizes and 300/600 dpi options
+- **Style control** — closed frame by default, optional minor ticks, sans/serif fonts, legend location and frame, Okabe–Ito colors, font size, line width, bold, B&W line styles and grid (zoom preserved on appearance changes)
+- **Logarithmic axes** — enable Log X or Log Y for positive data, including Bode plots on a frequency axis
 
 ## Install
 
@@ -76,7 +77,7 @@ python -m vplot
 
 ```bash
 vp                          # launch GUI, then File > Open
-vp                          # or Ctrl+O inside the app
+vplot examples/demo_waveform.vcsv
 ```
 
 ### Supported formats
@@ -98,12 +99,12 @@ vp                          # or Ctrl+O inside the app
 | **Cursor** | Click to place measurement markers (2 max) |
 | **Home** | Reset to full auto-scale |
 | **Back / Fwd** | Navigate zoom history |
-| **PNG/PDF/SVG/EPS** | Export current view |
+| **PNG/PDF/SVG/EPS** | Export the current view with publication sizing options |
 
 ### Range toolbar
 
 - **X label / Y label**: edit axis label text (press Enter to apply)
-- **X range / Y range**: type values with SI suffixes (`5n`, `2.5u`, `100m`) and click Apply
+- **X range / Y range**: type values with SI suffixes (`5n`, `2.5u`, `100m`) and click Apply. Logarithmic limits must be positive.
 - **Auto**: reset that axis to auto-scale
 - **◄ ►**: switch between subplots (for Y range editing)
 
@@ -113,6 +114,43 @@ vp                          # or Ctrl+O inside the app
 - **Click label**: select signal for measurements
 - **Double-click label**: rename the signal
 - **Right-click**: split signal to own subplot, merge into another, or delete from view
+
+### Style and logarithmic axes
+
+Use **Box frame** for four inward-ticked spines with labels on the left and bottom.
+Turn on **Minor ticks** for subdivisions on linear axes and ticks at 2–9 per decade
+on log axes. Log labels show powers of ten in the base unit. Nonpositive samples
+are omitted along a log axis. For signed dB or phase values, enable **Log X**
+and keep Y linear.
+
+Use **Font** for Sans or Serif with CJK fallback, **Legend** for automatic or
+corner placement and **Legend frame** to control its border. **Palette** offers
+the original colors and Okabe–Ito. Grid and whole-legend visibility are in **View**.
+
+### Publication export and command line
+
+Select **Current window**, **IEEE single column** (3.5 in), **IEEE double column**
+(7.16 in), or **Custom**. Column presets set height based on subplot count and start at 8 pt text and
+1 pt lines. Both sizes are editable for column and custom exports. Current
+window uses the sizes shown in the viewer.
+Export preserves signal choices, labels and visible ranges, and omits cursor
+markers and crosshairs. PDF embeds selectable text. SVG can retain text for
+editing or convert it to paths for consistent rendering across hosts.
+
+Save a figure without opening a window:
+
+```bash
+vplot examples/demo_waveform.vcsv --export waveform.pdf --width-in 3.5 --font serif --minor
+vplot ac.csv --export bode.png --logx --minor --width-in 7.16 --dpi 600
+```
+
+Use `--signals 'V(out+),V(diff)'` to select signals by their input names.
+The CLI uses 8 pt text and 1 pt lines at either IEEE column width. Override
+them with `--font-size` and `--line-width`. Adjust height with `--height-in`
+and appearance with options such as
+`--style open`, `--no-grid`, `--palette okabe-ito` and `--svg-text`.
+Run `vplot --help` for all options. The `vp` and `python -m vplot` entry points
+accept the same arguments.
 
 ### Keyboard shortcuts
 
