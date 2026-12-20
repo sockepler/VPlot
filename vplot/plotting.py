@@ -83,6 +83,8 @@ class PlotView:
     ylabels: dict[int, str] = field(default_factory=dict)
     xlim: Optional[tuple[float, float]] = None
     ylims: dict[int, tuple[float, float]] = field(default_factory=dict)
+    # Quantity per subplot, drawn as "Gain [dB]" with the SI prefix of the visible range.
+    ynames: dict[int, str] = field(default_factory=dict)
 
 
 class LogDataError(ValueError):
@@ -192,10 +194,11 @@ def valid_limits(limits, logarithmic=False):
 def _trace_data(data, view, style):
     traces = {}
     empty_groups = []
+    own_x = getattr(data, "signal_x", None) or {}
     for gid, names in view.groups.items():
         has_log_data = False
         for name in names:
-            x, y = data.x_data, data.signals[name]
+            x, y = own_x.get(name, data.x_data), data.signals[name]
             length = min(len(x), len(y))
             x, y = x[:length], y[:length]
             if style.logx or style.logy:
@@ -242,7 +245,11 @@ def refresh_axis_labels(axes, data, view, style):
     for ax, (gid, names) in zip(axes, view.groups.items()):
         prefix = _format_axis(ax.yaxis, ax.get_ylim(), minus)
         unit = data.signal_units.get(names[0], "")
-        ax.set_ylabel(view.ylabels.get(gid, f"[{prefix}{unit}]" if unit else "Value"),
+        ylabel = f"[{prefix}{unit}]" if unit else "Value"
+        quantity = getattr(view, "ynames", {}).get(gid)
+        if quantity:
+            ylabel = f"{quantity} [{prefix}{unit}]" if prefix or unit else quantity
+        ax.set_ylabel(view.ylabels.get(gid, ylabel),
                       fontproperties=font, color="#222222", labelpad=6)
 
 
@@ -336,8 +343,12 @@ def publication_height(width: float, panels: int) -> float:
 
 
 def export_waveforms(path, data, view, style, *, width, height, dpi=300, svg_text=False,
-                     fmt=None):
-    """Render to a separate canvas with an exact page size and no GUI artists."""
+                     fmt=None, metadata=None):
+    """Render to a separate canvas with an exact page size and no GUI artists.
+
+    metadata is passed to Figure.savefig, for example {"Date": None} for an SVG
+    without a time stamp.
+    """
     fmt = fmt or Path(path).suffix.lower().lstrip(".")
     if fmt not in EXPORT_FORMATS:
         raise ValueError(f"Unsupported export format: {fmt or '(missing extension)'}")
@@ -349,5 +360,6 @@ def export_waveforms(path, data, view, style, *, width, height, dpi=300, svg_tex
         fig = Figure(figsize=(width, height), facecolor="white", layout="constrained")
         FigureCanvasAgg(fig)
         render_waveforms(fig, data, view, style)
-        fig.savefig(path, format=fmt, dpi=dpi, facecolor="white", bbox_inches=fig.bbox_inches)
+        fig.savefig(path, format=fmt, dpi=dpi, facecolor="white", bbox_inches=fig.bbox_inches,
+                    metadata=metadata)
     return fig

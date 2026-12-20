@@ -475,8 +475,10 @@ class WaveformViewer(tk.Tk):
     def _open_file(self):
         fp = filedialog.askopenfilename(
             title="Open Waveform File",
-            filetypes=[("All Supported","*.csv *.vcsv *.psf *.txt *.dat *.tsv"),
-                       ("CSV","*.csv"),("VCSV","*.vcsv"),("PSF","*.psf"),
+            filetypes=[("All Supported","*.csv *.vcsv *.psf *.txt *.dat *.tsv "
+                                        "*.tran *.ac *.dc *.noise"),
+                       ("CSV","*.csv"),("VCSV","*.vcsv"),
+                       ("PSF ASCII","*.psf *.tran *.ac *.dc *.noise"),
                        ("Text","*.txt *.dat *.tsv"),("All","*.*")],
         )
         if fp:
@@ -1012,7 +1014,7 @@ class WaveformViewer(tk.Tk):
         sig = getattr(self, "selected_measure_signal", None)
         if sig not in self.checked_signals or not self.checked_signals[sig].get():
             sig = next(name for name, checked in self.checked_signals.items() if checked.get())
-        y, x = self.data.signals[sig], self.data.x_data
+        y, x = self.data.signals[sig], self.data.signal_x.get(sig, self.data.x_data)
         length = min(len(x), len(y))
         x, y = x[:length], y[:length]
         xmin, xmax = self.axes[0].get_xlim()
