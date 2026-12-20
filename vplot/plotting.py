@@ -48,7 +48,12 @@ _CJK_PRIORITY = (
     "Meiryo", "BIZ UDGothic", "MS Gothic", "Droid Sans Fallback", "Noto Sans CJK JP",
 )
 # Prefer TrueType families for selectable and portable PDF text.
-_SERIF_PRIORITY = ("Times New Roman", "STIXGeneral", "Liberation Serif", "Nimbus Roman")
+_SERIF_PRIORITY = (
+    "Times New Roman", "Liberation Serif", "Nimbus Roman", "STIXGeneral", "DejaVu Serif",
+)
+_SANS_PRIORITY = (
+    "Arial", "Helvetica", "Liberation Sans", "Nimbus Sans", "DejaVu Sans",
+)
 
 
 @dataclass(frozen=True)
@@ -148,10 +153,14 @@ def _font(style: PlotStyle, size: int):
     available = {font.name for font in font_manager.fontManager.ttflist}
     cjk = [family for family in _CJK_PRIORITY if family in available]
     serif = style.font == "serif"
-    latin = next((family for family in _SERIF_PRIORITY if family in available),
-                 "DejaVu Serif")
+    priority = _SERIF_PRIORITY if serif else _SANS_PRIORITY
+    fallback = priority[-1]
+    latin = next((family for family in priority if family in available), fallback)
+    families = [latin, *cjk]
+    if latin != fallback:
+        families.append(fallback)
     return font_manager.FontProperties(
-        family=[latin, *cjk, "DejaVu Sans"] if serif else ["DejaVu Sans", *cjk],
+        family=families,
         weight="bold" if style.bold else "normal",
         size=size, math_fontfamily="stix" if serif else "dejavusans",
     )
@@ -334,7 +343,7 @@ def export_waveforms(path, data, view, style, *, width, height, dpi=300, svg_tex
         raise ValueError(f"Unsupported export format: {fmt or '(missing extension)'}")
     if not np.isfinite([width, height, dpi]).all() or min(width, height, dpi) <= 0:
         raise ValueError("Export width, height and DPI must be finite and positive.")
-    with matplotlib.rc_context({"pdf.fonttype": 42, "ps.fonttype": 3,
+    with matplotlib.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42,
                                 "svg.fonttype": "none" if svg_text else "path",
                                 "axes.unicode_minus": False}):
         fig = Figure(figsize=(width, height), facecolor="white", layout="constrained")

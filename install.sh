@@ -32,7 +32,7 @@ if ! python3 -c "import tkinter" 2>/dev/null; then
     echo "  Ubuntu/Debian:  sudo apt install python3-tk"
     echo "  Fedora/RHEL:    sudo dnf install python3-tkinter"
     echo "  Arch:           sudo pacman -S tk"
-    echo "  macOS:          brew install python-tk"
+    echo "  macOS:          brew install python3-tk"
     echo ""
     exit 1
 fi
