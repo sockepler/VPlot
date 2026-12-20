@@ -292,10 +292,10 @@ def _read(path, input_format=None):
         raise InputError(f"{path} is a directory, not a waveform file.",
                          hint=f"List the results inside with: vplot inspect {path}") from None
     except (OSError, ValueError) as exc:
-        hint = None
-        if "no sweep" in str(exc):
+        message, _, hint = str(exc).partition("\n")     # parsers put the advice on line 2
+        if "no sweep" in message:
             hint = f"Read the values with: vplot inspect {path} --json"
-        raise InputError(str(exc).split("\nList them with")[0], hint=hint) from exc
+        raise InputError(message, hint=" ".join(hint.split()) or None) from exc
 
 
 def _inline(spec, where):
@@ -447,7 +447,8 @@ def _per_unit(figure, key, units, where):
     if len(units) > 1:
         raise UsageError(
             f"{where}.{key}: the figure has {len(units)} panels, so give one value per unit",
-            hint=f'For example {{"{units[0]}": ..., "{units[1]}": ...}}, or list traces of '
+            hint=f'For example {{"{units[0]}": ..., "{units[1]}": ...}} (on the command '
+                 f'line: --{key} {units[0]}=... --{key} {units[1]}=...), or list traces of '
                  'one unit, or set "panels": "single".')
     return {units[0]: value}
 
@@ -505,6 +506,16 @@ def _render_figure(figure, where, base_dir, read, warnings):
     traces = _traces(figure, data, where, read)
     if not traces:
         raise InputError(f"{where}: the input contains no plottable signals")
+    for trace in traces:
+        trace["finite"] = int(np.count_nonzero(np.isfinite(trace["x"]) & np.isfinite(trace["y"])))
+        if trace["finite"] < 2:
+            warnings.append(f"{where}: {trace['label']!r} has {trace['finite']} finite "
+                            "point(s) and draws no line")
+    if all(trace["finite"] < 2 for trace in traces):
+        del warnings[-len(traces):]
+        raise InputError(
+            f"{where}: no curve has two or more finite points, so there is nothing to draw",
+            hint="Read single values with: vplot inspect FILE --json")
     mode = figure.get("panels") or ("split" if rules["single_panel"] else "by-unit")
     units = list(dict.fromkeys(trace["unit"] for trace in traces))
     if mode == "single":
@@ -557,6 +568,10 @@ def _render_figure(figure, where, base_dir, read, warnings):
             if unit in ylims:
                 view.ylims[gid] = ylims[unit]
         drawn = [trace for panel in file_panels for trace in panel]
+        if xlim is not None and not any(
+                np.any((trace["x"] >= xlim[0]) & (trace["x"] <= xlim[1])) for trace in drawn):
+            warnings.append(f"{where}: no sample lies inside xlim [{xlim[0]:g}, {xlim[1]:g}]; "
+                            f"the data spans {_span(np.concatenate([t['x'] for t in drawn]))}")
         shot = figure.get("preview") or None
         if shot is True:
             shot = target.with_suffix(".png")
@@ -757,7 +772,8 @@ def inspect_path(path, input_format=None):
         try:
             psf = read_psf_ascii(path)
         except (OSError, ValueError) as exc:
-            raise InputError(str(exc)) from exc
+            message, _, hint = str(exc).partition("\n")
+            raise InputError(message, hint=" ".join(hint.split()) or None) from exc
         if "analysis type" in psf.header:
             result["analysis"] = psf.header["analysis type"]
         if psf.sweep is None:
@@ -774,7 +790,7 @@ def inspect_path(path, input_format=None):
     result.update(
         format=data.metadata.get("format"),
         x={"name": xname, "unit": xunit, "points": len(x), "range": _span(x),
-           "spacing": "log" if _log_spaced(x) else
+           "spacing": "single point" if len(x) < 2 else "log" if _log_spaced(x) else
                       "linear" if uniform else "irregular" if increasing else "not increasing"},
         signals=[],
     )
@@ -794,4 +810,9 @@ def inspect_path(path, input_format=None):
         if name in data.signal_x:
             entry["x_range"] = _span(data.signal_x[name])
         result["signals"].append(entry)
+    if not result["signals"]:
+        raise InputError(
+            f"{path.name} has an X column ({xname!r}, {len(x)} rows) but no numeric signal column",
+            hint="Columns that hold text are skipped. Expected a header row, then rows of "
+                 "numbers with X in the first column.")
     return _jsonable(result)

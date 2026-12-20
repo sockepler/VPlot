@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import traceback
 
@@ -98,11 +99,14 @@ def _command_parser():
     figure.add_argument("--input-format", choices=("auto", "csv", "vcsv", "psf"))
     figure.add_argument("--preset", choices=tuple(PRESETS), help="default: lab")
     figure.add_argument("--xname", help="X quantity, drawn as 'Time [ns]'")
-    figure.add_argument("--yname", help="Y quantity, drawn as 'Gain [dB]'")
+    figure.add_argument("--yname", action="append", metavar="NAME | UNIT=NAME",
+                        help="Y quantity, drawn as 'Gain [dB]'; with several units repeat "
+                             "it per unit: --yname dB=Gain --yname deg=Phase")
     figure.add_argument("--xunit")
     figure.add_argument("--yunit", help="unit for signals without one")
     figure.add_argument("--xlabel", help="complete X label, without SI prefix")
-    figure.add_argument("--ylabel", help="complete Y label, without SI prefix")
+    figure.add_argument("--ylabel", action="append", metavar="TEXT | UNIT=TEXT",
+                        help="complete Y label, without SI prefix (per unit as for --yname)")
     figure.add_argument("--xlim", nargs=2, type=float, metavar=("LOW", "HIGH"))
     figure.add_argument("--ylim", nargs=2, type=float, metavar=("LOW", "HIGH"))
     scale = figure.add_mutually_exclusive_group()
@@ -206,6 +210,15 @@ def _render(args):
         raise UsageError("render needs -o OUT for a waveform file",
                          hint="Example: vplot render data.csv -o figure.svg")
     figure = {**options, "input": args.source}
+    for key in ("yname", "ylabel"):         # one text, or UNIT=TEXT for each unit
+        values = options.get(key)
+        if values and (len(values) > 1 or re.match(r"[^\s=\[(]*=", values[0])):
+            if not all("=" in value for value in values):
+                raise UsageError(f"--{key} given more than once needs UNIT=TEXT each time",
+                                 hint=f"Example: --{key} V=Output --{key} A=Current")
+            figure[key] = dict(value.split("=", 1) for value in values)
+        elif values:
+            figure[key] = values[0]
     if args.signal:
         figure["traces"] = args.signal
     if args.style:
@@ -229,6 +242,17 @@ def _number(value):
     return "-" if value is None else f"{value:.6g}"
 
 
+def _scalar(value):
+    """Text of a value of a result without a sweep; JSON turned NaN into None."""
+    if value is None:
+        return "nan"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_scalar(item) for item in value) + "]"
+    return str(value)
+
+
 def _print_result(command, result):
     if command == "render":
         for item in result["outputs"]:
@@ -247,8 +271,15 @@ def _print_result(command, result):
               f"{len(result['scalars'])} values")
         for item in result["scalars"]:
             value = item["value"]
-            print(f"  {item['name']:<28} {_number(value) if isinstance(value, float) else value}"
-                  f" {item['unit']}")
+            if isinstance(value, dict):         # a struct, for example a device
+                print(f"  {item['name']}  ({item['type']})")
+                for key, part in value.items():
+                    print(f"    {key:<26} {_scalar(part)} "
+                          f"{item.get('units', {}).get(key, '')}".rstrip())
+            else:
+                print(f"  {item['name']:<28} {_scalar(value)} {item['unit']}".rstrip())
+            for key, note in item.get("properties", {}).items():
+                print(f"    {key}: {note}")
     else:
         x = result["x"]
         print(f"{result['path']}: {result['format']}, {x['points']} points")

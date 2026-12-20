@@ -91,6 +91,41 @@ def spectre_dcop(path):
         '"out" "V" 1.000000000000000e+00', "END", ""]))
 
 
+def spectre_devices(path):
+    """Operating-point data of devices: STRUCT values with units, text and a note."""
+    path.write_text("\n".join([
+        "HEADER", '"PSFversion" "1.00"', '"analysis type" "info"',
+        "TYPE", '"mos" STRUCT(', '"region" INT BYTE PROP(', '"key" "region"', ")",
+        '"ids" FLOAT DOUBLE PROP(', '"units" "A"', '"description" "Drain current"', ")",
+        '"vgs" FLOAT DOUBLE PROP(', '"units" "V"', ")", '"gm" FLOAT DOUBLE PROP(', '"units" "S"',
+        ")", ") PROP(", '"key" "inst"', ")",
+        '"state" STRING *', '"dB" FLOAT DOUBLE PROP(', '"units" "dB"', ")",
+        "VALUE", '"M0" "mos" (', "2", "1.000000e-05", "6.000000e-01", "2.000000e-04",
+        ") PROP(", '"model" "nch"', ")",
+        '"M1" "mos" (2 2.000000e-05 -7.000000e-01 3.000000e-04)',
+        '"gainMargin" "dB" nan PROP(', '"gainMarginInfo" "No gain margin. Phase does not reach 0 Deg"',
+        ")", '"stb_state" "state" "The circuit is stable."', "END", ""]))
+
+
+def spectre_groups(path, points=5):
+    """A swept result with a GROUP of traces and a STRUCT trace."""
+    lines = [
+        "HEADER", '"PSFversion" "1.00"', '"analysis type" "noise"',
+        "TYPE", '"sweep" FLOAT DOUBLE PROP(', '"key" "sweep"', ")",
+        '"V" FLOAT DOUBLE PROP(', '"units" "V"', ")", '"I" COMPLEX DOUBLE PROP(', '"units" "A"', ")",
+        '"parts" STRUCT(', '"flicker" FLOAT DOUBLE PROP(', '"units" "V^2/Hz"', ")",
+        '"thermal" FLOAT DOUBLE PROP(', '"units" "V^2/Hz"', ")", ")",
+        "SWEEP", '"freq" "sweep" PROP(', '"units" "Hz"', ")",
+        "TRACE", '"group" GROUP 3', '"a" "V"', '"b" "I"', '"c" "V"', '"M0" "parts"', '"out" "V"',
+        "VALUE",
+    ]
+    for index in range(points):
+        lines += [f'"freq" {10.0 ** index:.6e}', f'"group" {index:.6e}', f"({index}.5 -{index}.5)",
+                  f"{10 + index:.6e}", '"M0" (', f"{index}e-18", f"{2 * index}e-18", ")",
+                  f'"out" {-index:.6e}']
+    path.write_text("\n".join([*lines, "END", ""]))
+
+
 def tick_scale(axis):
     return axis.get_major_formatter().scale
 
@@ -205,6 +240,48 @@ class AgentCliTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no sweep"):
             load_file(str(self.dir / "dcop.dc"))
 
+    def test_spectre_psf_structs_groups_and_text_values(self):
+        spectre_devices(self.dir / "devices.info")
+        info = inspect_path(self.dir / "devices.info")
+        self.assertEqual((info["kind"], info["analysis"]), ("scalars", "info"))
+        device, second, margin, state = info["scalars"]
+        self.assertEqual(device, {
+            "name": "M0", "type": "mos", "unit": "",
+            "value": {"region": 2.0, "ids": 1e-05, "vgs": 0.6, "gm": 2e-04},
+            "units": {"region": "", "ids": "A", "vgs": "V", "gm": "S"},
+            "properties": {"model": "nch"}})
+        self.assertEqual(second["value"]["vgs"], -0.7)      # the struct on one line
+        self.assertEqual((margin["value"], margin["unit"], margin["properties"]),
+                         (None, "dB", {"gainMarginInfo": "No gain margin. Phase does not reach 0 Deg"}))
+        self.assertEqual((state["value"], state["type"]), ("The circuit is stable.", "state"))
+        code, text, _ = cli("inspect", self.dir / "devices.info")
+        self.assertEqual(code, 0)
+        for expected in ("M0  (mos)", "ids                        1e-05 A", "gainMargin",
+                         " nan dB", "gainMarginInfo: No gain margin", "The circuit is stable."):
+            self.assertIn(expected, text)
+
+        spectre_groups(self.dir / "groups.noise")
+        psf = read_psf_ascii(self.dir / "groups.noise")
+        steps = np.arange(5.0)
+        self.assertEqual(list(psf.signals), ["a", "b", "c", "M0:flicker", "M0:thermal", "out"])
+        np.testing.assert_allclose(psf.x, 10.0 ** steps)
+        np.testing.assert_allclose(psf.signals["a"], steps)
+        np.testing.assert_allclose(psf.signals["b"], (steps + 0.5) - 1j * (steps + 0.5))
+        np.testing.assert_allclose(psf.signals["c"], 10 + steps)
+        np.testing.assert_allclose(psf.signals["M0:thermal"], 2e-18 * steps)
+        np.testing.assert_allclose(psf.signals["out"], -steps)
+        self.assertEqual((psf.units["b"], psf.units["M0:flicker"]), ("A", "V^2/Hz"))
+        self.assertFalse(psf.truncated)
+        text = (self.dir / "groups.noise").read_text()      # group members under their names
+        for index in range(5):
+            text = text.replace(f'"group" {index:.6e}\n({index}.5 -{index}.5)\n{10 + index:.6e}\n',
+                                f'"a" {index:.6e}\n"b" ({index}.5 -{index}.5)\n"c" {10 + index:.6e}\n')
+        (self.dir / "named.noise").write_text(text)
+        named = read_psf_ascii(self.dir / "named.noise")
+        self.assertEqual(list(named.signals), list(psf.signals))
+        for name in psf.signals:
+            np.testing.assert_allclose(named.signals[name], psf.signals[name])
+
     def test_csv_x_axis_follows_the_header(self):
         for header, expected in {
                 "time": ("time", "s"), "t": ("t", "s"), "Time (ns)": ("Time", "ns"),
@@ -310,6 +387,16 @@ class AgentCliTest(unittest.TestCase):
                 path.write_bytes(bytes(range(256)) * 4 if text is None else text.encode())
                 with self.assertRaisesRegex(ValueError, message):
                     load_file(str(path))
+        euro = self.dir / "euro.csv"                       # ';' with decimal commas
+        euro.write_text("time;V(out)\n0;1,5\n1e-9;2,5\n2e-9;3,25\n")
+        np.testing.assert_allclose(load_file(str(euro)).signals["V(out)"], [1.5, 2.5, 3.25])
+        only_x = self.dir / "only_x.csv"
+        only_x.write_text("time,note\n0,a\n1,b\n")
+        with self.assertRaisesRegex(InputError, "no numeric signal column"):
+            inspect_path(only_x)
+        with self.assertRaises(InputError) as caught:
+            inspect_path(self.dir / "blob.csv")
+        self.assertIn("psfascii", caught.exception.hint)   # the advice is the hint
         mixed = self.dir / "mixed.csv"                     # a text cell must not stop the load
         mixed.write_text("time,V(out),note\n0,1,ok\n1e-9,n/a,ok\n2e-9,3,ok\n")
         data = load_file(str(mixed))
@@ -350,6 +437,10 @@ class AgentCliTest(unittest.TestCase):
         self.assertEqual([(Path(item["path"]).name, item["panels"][0]["ylabel"])
                           for item in result["outputs"]],
                          [("all_p1.svg", "Voltage [V]"), ("all_p2.svg", "Current [mA]")])
+        code, result = cli_json("render", self.dir / "tran.csv", "-o", self.out("named.svg"),
+                                "--yname", "V=Output", "--yname", "A=Load current")
+        self.assertEqual([item["panels"][0]["ylabel"] for item in result["outputs"]],
+                         ["Output [V]", "Load current [mA]"])
         code, text, _ = cli("render", self.dir / "sweep.csv", "-o", self.out("dc.svg"))
         self.assertEqual(code, 0)
         self.assertIn("wrote", text)
@@ -464,6 +555,7 @@ class AgentCliTest(unittest.TestCase):
             (2, "usage_error", ["render", csv, "-o", out, "--xlim", "5", "1"]),
             (2, "usage_error", ["render", csv, "-o", out, "--bogus"]),            # argparse
             (2, "usage_error", ["render", "-", "-o", out]),
+            (2, "usage_error", ["render", csv, "-o", out, "--yname", "Output", "--yname", "A=I"]),
             (3, "input_error", ["render", self.dir / "absent.csv", "-o", out]),
             (3, "input_error", ["render", csv, "-o", out, "-s", "V(out)"]),
             (3, "input_error", ["render", self.dir / "dcop.dc", "-o", out]),
@@ -499,6 +591,12 @@ class AgentCliTest(unittest.TestCase):
         self.assertIn("'traces'", caught.exception.hint)                      # did you mean
         with self.assertRaisesRegex(UsageError, "one value per unit"):
             render_spec({"input": str(csv), "output": str(out), "yname": "Output"})
+        with self.assertRaisesRegex(InputError, "nothing to draw") as caught:
+            render_spec({"output": str(out), "data": {"x": [1e6], "signals": {"v": [0.5]}}})
+        self.assertIn("vplot inspect", caught.exception.hint)
+        result = render_spec({"input": str(csv), "output": str(self.out("far.svg")),
+                              "traces": ["V(outp)"], "xlim": [1, 2]})
+        self.assertIn("no sample lies inside xlim", result["warnings"][0])
         with self.assertRaisesRegex(InputError, "Log Y requires positive data"):
             render_spec({"output": str(out), "logy": True,
                          "data": {"x": [1, 2, 3], "signals": {"v": [-1, -2, -3]}}})
@@ -564,6 +662,8 @@ class AgentCliTest(unittest.TestCase):
                 "name": "vplot_render", "arguments": {"spec": {"input": "absent.csv",
                                                                "output": "x.svg"}}}},
             {"jsonrpc": "2.0", "id": 6, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+                "name": "vplot_inspect", "arguments": {}}},
         ]
         env = {**os.environ, "PYTHONPATH": str(ROOT)}
         env.pop("DISPLAY", None)
@@ -573,7 +673,7 @@ class AgentCliTest(unittest.TestCase):
             capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         replies = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4, 5, 6, None])
+        self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4, 5, 6, 7, None])
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "vplot")
         self.assertEqual([tool["name"] for tool in replies[1]["result"]["tools"]],
@@ -587,8 +687,11 @@ class AgentCliTest(unittest.TestCase):
         failed = json.loads(replies[4]["result"]["content"][0]["text"])
         self.assertEqual((replies[4]["result"]["isError"], failed["error"]["code"]),
                          (True, "input_error"))
-        self.assertEqual((replies[5]["error"]["code"], replies[6]["error"]["code"]),
+        self.assertEqual((replies[5]["error"]["code"], replies[7]["error"]["code"]),
                          (-32601, -32700))
+        missing = json.loads(replies[6]["result"]["content"][0]["text"])
+        self.assertEqual((missing["error"]["code"], missing["error"]["message"]),
+                         ("usage_error", "vplot_inspect: missing argument 'path'"))
 
     # ── the Python API that lab scripts already use ──
     def test_existing_python_api_still_works(self):

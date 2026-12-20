@@ -9,9 +9,9 @@ import json
 import sys
 
 from . import __version__
-from .render import SPEC_SCHEMA, VPlotError, inspect_path, render_spec
+from .render import SPEC_SCHEMA, UsageError, VPlotError, inspect_path, render_spec
 
-PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _FORMAT = {"enum": ["auto", "csv", "vcsv", "psf"]}
 TOOLS = [
     {"name": "vplot_inspect",
@@ -37,6 +37,11 @@ TOOLS = [
 
 def _call_tool(name, arguments):
     try:
+        required = next(tool for tool in TOOLS if tool["name"] == name)["inputSchema"]["required"]
+        missing = [key for key in required if key not in arguments]
+        if missing:
+            raise UsageError(f"{name}: missing argument {missing[0]!r}",
+                             hint=f"Arguments: {', '.join(required)} (required)")
         if name == "vplot_inspect":
             payload = inspect_path(arguments["path"], arguments.get("input_format"))
         else:

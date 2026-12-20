@@ -75,6 +75,18 @@ def _skip_comment_lines(lines: list[str]) -> int:
     return count
 
 
+_DECIMAL_COMMA = re.compile(r"[-+]?\d*,\d+(?:[eE][-+]?\d+)?")
+
+
+def _decimal_comma(data_lines, delim) -> bool:
+    """True when the numbers of a file delimited by ';' or tabs use a decimal comma."""
+    if delim not in (";", "\t"):
+        return False
+    cells = [cell for line in data_lines for cell in _split_cells(line.strip(), delim) if cell]
+    return any(_DECIMAL_COMMA.fullmatch(cell) for cell in cells) \
+        and not any(_is_number(cell) and "." in cell for cell in cells)
+
+
 def _numeric_columns(df):
     """Turn text cells into NaN and drop the columns that hold no number at all."""
     for col in df.columns:
@@ -168,6 +180,7 @@ def parse_csv(filepath: str) -> WaveformData:
         df = pd.read_csv(
             path,
             sep=delim,
+            decimal="," if _decimal_comma(head_lines[skip + 1:], delim) else ".",
             skiprows=skip,
             header="infer" if names is None else None,
             names=names,
@@ -383,6 +396,10 @@ _PSF_KEYWORDS = frozenset(("HEADER", "TYPE", "SWEEP", "TRACE", "VALUE", "END"))
 _PSF_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|(PROP\(|STRUCT\(|\(|\))|([^\s()"]+)')
 _PSF_VALUE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*(?:"((?:[^"\\]|\\.)*)"\s*)?(.*)$')
 _PSF_TYPE_UNITS = {"V": "V", "I": "A"}
+_BINARY_HINT = (
+    "Binary PSF is not supported. Rerun Spectre with '-format psfascii', "
+    "or export CSV/VCSV from Virtuoso."
+)
 COMPLEX_MODES = ("db-phase", "raw")
 
 
@@ -395,7 +412,10 @@ class PsfData:
     x: np.ndarray = field(default_factory=lambda: np.empty(0))
     signals: dict = field(default_factory=dict)   # name -> float or complex array
     units: dict = field(default_factory=dict)
-    scalars: dict = field(default_factory=dict)   # name -> {"type", "value", "unit"}
+    # name -> {"type", "value", "unit"}; "units" by field for a struct value, and
+    # "properties" for the notes Spectre attaches to a value (for example why a stability
+    # margin does not exist)
+    scalars: dict = field(default_factory=dict)
     truncated: bool = False               # the last sweep point was incomplete and dropped
 
 
@@ -451,15 +471,34 @@ def _psf_props(tokens, i):
 
 
 def _psf_typedef(tokens, i):
+    """Read one type at tokens[i]. Return (name, info, next index).
+
+    info["width"] is the number of values one entry of the type holds: 2 for COMPLEX, and
+    for a STRUCT the sum over its fields, whose names and units are in "fields" and
+    "field_units" (nested structs are flattened to "outer.inner").
+    """
     name = tokens[i][1]
     i += 1
-    info = {"complex": False, "units": "", "fields": None}
+    info = {"complex": False, "units": "", "fields": None, "field_units": None, "width": 1}
     if i < len(tokens) and tokens[i][0] == "STRUCT(":
         i += 1
-        info["fields"] = []
+        info["fields"], info["field_units"], width = [], [], 0
         while i < len(tokens) and tokens[i][0] != ")":
-            field_name, _, i = _psf_typedef(tokens, i)
-            info["fields"].append(field_name)
+            if tokens[i][0] != "str":
+                i += 1
+                continue
+            field_name, field_info, i = _psf_typedef(tokens, i)
+            if field_info["fields"] is not None:
+                info["fields"] += [f"{field_name}.{inner}" for inner in field_info["fields"]]
+                info["field_units"] += field_info["field_units"]
+            elif field_info["complex"]:
+                info["fields"] += [f"{field_name}.re", f"{field_name}.im"]
+                info["field_units"] += [field_info["units"]] * 2
+            else:
+                info["fields"].append(field_name)
+                info["field_units"].append(field_info["units"])
+            width += field_info["width"]
+        info["width"] = width
         i += 1
     else:
         while i < len(tokens) and tokens[i][0] in ("word", "("):
@@ -467,7 +506,7 @@ def _psf_typedef(tokens, i):
                 while i < len(tokens) and tokens[i][0] != ")":
                     i += 1
             elif tokens[i][1].upper() == "COMPLEX":
-                info["complex"] = True
+                info["complex"], info["width"] = True, 2
             i += 1
     props, i = _psf_props(tokens, i)
     info["units"] = str(props.get("units", "") or "")
@@ -514,16 +553,21 @@ def _psf_traces(tokens):
 
 
 def _psf_value_entries(lines):
-    """Yield [name, type name or None, numbers, properties] for every VALUE entry."""
+    """Yield [name, type name or None, values, properties] for every VALUE entry.
+
+    values is an array of floats.  An entry that holds text (a STRING type, or a struct
+    with a text field) has a list of floats and strings instead.
+    """
     current, in_props = None, False
     for text in lines:
         if in_props:
             if text.startswith(")"):
                 in_props = False
             else:
-                pair = re.findall(r'"((?:[^"\\]|\\.)*)"', text)
-                if len(pair) >= 2:
-                    current[3][pair[0]] = pair[1]
+                pair = _PSF_TOKEN.findall(text)      # "key" "text"  or  "key" number
+                if len(pair) >= 2 and not (pair[0][1] or pair[0][2] or pair[1][1]):
+                    current[3][pair[0][0]] = _psf_scalar(pair[1][2]) if pair[1][2] \
+                        else pair[1][0]
             continue
         rest = text
         if text.startswith('"'):
@@ -535,22 +579,32 @@ def _psf_value_entries(lines):
             continue
         rest, has_props, tail = rest.partition("PROP(")
         in_props = bool(has_props) and ")" not in tail
+        if '"' in rest:
+            current[2] = list(current[2])
+            for string, punct, word in _PSF_TOKEN.findall(rest):
+                if not punct:
+                    current[2].append(_psf_scalar(word) if word else string)
+            continue
+        values = current[2]
         for token in rest.replace("(", " ").replace(")", " ").split():
             try:
-                current[2].append(float(token))
+                values.append(float(token))
             except ValueError:
-                current[2].append(float("nan"))
+                values.append(float("nan"))
     if current is not None:
         yield current
 
 
+def _psf_numbers(values):
+    """Return values as an array of floats; text becomes NaN."""
+    if isinstance(values, array):
+        return values
+    return array("d", (value if isinstance(value, float) else float("nan") for value in values))
+
+
 def _psf_lines(path: Path):
     if is_binary_psf(path):
-        raise ValueError(
-            f"'{path.name}' is a binary PSF file.\n"
-            "Binary PSF is not supported. Please export from Virtuoso as CSV/VCSV,\n"
-            "or use 'psf2csv' / 'ocean' scripts to convert."
-        )
+        raise ValueError(f"'{path.name}' is a binary PSF file.\n{_BINARY_HINT}")
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.read().splitlines()
 
@@ -598,19 +652,23 @@ def _read_spectre_psf(path: Path, lines) -> PsfData:
     sweep_tokens = _psf_tokens(sections.get("SWEEP", ()))
     if not sweep_tokens:
         for name, type_name, numbers, props in _psf_value_entries(sections["VALUE"]):
-            fields = types.get(type_name, {}).get("fields")
+            info = types.get(type_name, {})
+            fields = info.get("fields")
+            entry = {"type": type_name, "unit": unit_of(type_name, props.pop("units", None))}
             if fields and len(numbers) == len(fields):
-                value = dict(zip(fields, numbers))
-            elif types.get(type_name, {}).get("complex") and len(numbers) == 2:
-                value = complex(*numbers)
+                entry["value"] = dict(zip(fields, numbers))
+                entry["units"] = dict(zip(fields, info["field_units"]))
+            elif info.get("complex") and len(numbers) == 2:
+                entry["value"] = complex(*numbers)
             elif len(numbers) == 1:
-                value = numbers[0]
-            elif numbers:
-                value = list(numbers)
+                entry["value"] = numbers[0]
+            elif len(numbers):
+                entry["value"] = list(numbers)
             else:                       # '"name" "text"' holds a string value
-                value, type_name = type_name, None
-            result.scalars[name] = {"type": type_name, "value": value,
-                                    "unit": unit_of(type_name, props.get("units"))}
+                entry.update(type=None, value=type_name, unit="")
+            if props:
+                entry["properties"] = props
+            result.scalars[name] = entry
         return result
 
     result.sweep = sweep_tokens[0][1]
@@ -623,17 +681,17 @@ def _read_spectre_psf(path: Path, lines) -> PsfData:
 
     columns = {}
     for name, _, numbers, _ in _psf_value_entries(sections["VALUE"]):
+        numbers = _psf_numbers(numbers)
         column = columns.get(name)
         if column is None:
             columns[name] = numbers
         else:
             column.extend(numbers)
 
-    def arity(type_name):
-        info = types.get(type_name, {})
-        return len(info["fields"]) if info.get("fields") else 2 if info.get("complex") else 1
-
-    widths = {name: arity(type_name) for name, type_name, _ in traces}
+    widths = {name: types.get(type_name, {}).get("width", 1) for name, type_name, _ in traces}
+    for group, members in list(groups.items()):
+        if not len(columns.get(group, ())) and any(member in columns for member in members):
+            del groups[group]           # the members were written under their own names
     member_of = {member: group for group, members in groups.items() for member in members}
     x = np.frombuffer(columns.get(result.sweep, array("d")), dtype=float)
     tables = {}
@@ -654,11 +712,11 @@ def _read_spectre_psf(path: Path, lines) -> PsfData:
             offsets[member_of[name]] = start + widths[name]
         block = table[:, start:start + widths[name]]
         unit = unit_of(type_name, own_unit)
-        fields = types.get(type_name, {}).get("fields")
-        if fields:
-            for index, field_name in enumerate(fields):
+        info = types.get(type_name, {})
+        if info.get("fields"):
+            for index, field_name in enumerate(info["fields"]):
                 result.signals[f"{name}:{field_name}"] = block[:, index].copy()
-                result.units[f"{name}:{field_name}"] = ""
+                result.units[f"{name}:{field_name}"] = info["field_units"][index]
         elif widths[name] == 2:
             result.signals[name] = block[:, 0] + 1j * block[:, 1]
             result.units[name] = unit
@@ -845,10 +903,6 @@ def _parse_psf_plain(path, lines) -> WaveformData:
 
 
 _TEXT_EXTENSIONS = (".csv", ".txt", ".dat", ".tsv")
-_BINARY_HINT = (
-    "Binary PSF is not supported. Rerun Spectre with '-format psfascii', "
-    "or export CSV/VCSV from Virtuoso."
-)
 
 
 def detect_format(filepath) -> str:
