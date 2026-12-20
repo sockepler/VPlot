@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vplot"
-version = "1.2.0"
+version = "1.3.0"
 description = "Analog circuit waveform viewer with IEEE-style SI-prefix formatting"
 readme = "README.md"
 license = {text = "MIT"}
@@ -19,11 +19,14 @@ dependencies = [
 yaml = ["pyyaml"]
 test = ["pytest", "pillow", "pyyaml"]
 
+# vplot and vp are console commands, so that the headless commands print on Windows too;
+# vplotw opens the viewer there without a console window.
 [project.scripts]
 vp = "vplot.cli:main"
+vplot = "vplot.cli:main"
 
 [project.gui-scripts]
-vplot = "vplot.cli:main"
+vplotw = "vplot.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["vplot*"]

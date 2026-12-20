@@ -104,9 +104,11 @@ def _command_parser():
                              "it per unit: --yname dB=Gain --yname deg=Phase")
     figure.add_argument("--xunit")
     figure.add_argument("--yunit", help="unit for signals without one")
-    figure.add_argument("--xlabel", help="complete X label, without SI prefix")
+    figure.add_argument("--xlabel", help="complete X label such as 'Time [s]'; the ticks then "
+                                         "show the data values, without SI prefix")
     figure.add_argument("--ylabel", action="append", metavar="TEXT | UNIT=TEXT",
-                        help="complete Y label, without SI prefix (per unit as for --yname)")
+                        help="complete Y label, drawn over the data values (per unit as "
+                             "for --yname)")
     figure.add_argument("--xlim", nargs=2, type=float, metavar=("LOW", "HIGH"))
     figure.add_argument("--ylim", nargs=2, type=float, metavar=("LOW", "HIGH"))
     scale = figure.add_mutually_exclusive_group()

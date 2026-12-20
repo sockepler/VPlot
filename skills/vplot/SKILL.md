@@ -26,8 +26,9 @@ rule is not written; the error says which rule and how to fix it.
    ```
 
    Give every curve an English legend label (`NAME=Label`, or `label` in a spec) and every
-   axis a quantity (`--xname`, `--yname`); the unit and SI prefix are added for you
-   ("Gain [dB]", "Time [ns]"). Always pass `--preview` (`"preview": true`).
+   axis a quantity (`--xname`, `--yname`); the unit and SI prefix are added for you and
+   the tick values are scaled to match ("Gain [dB]", "Time [ns]"). Always pass
+   `--preview` (`"preview": true`).
 
 3. **Check** the JSON on stdout: `ok` is true, `outputs[].path` are the files you expect,
    `xlabel`, `panels[].ylabel`, `xlim` and `ylim` read as intended, and `warnings` is
@@ -42,13 +43,20 @@ When `ok` is false, apply `error.hint` and run the command again.
   `vplot render --help` lists the flags and exit codes.
 - Signals with different units go to separate files `OUT_p1.svg`, `OUT_p2.svg`, listed in
   `outputs`. With several units, key the Y settings by unit:
-  `"yname": {"dB": "Gain", "deg": "Phase"}`; the same holds for `ylabel` and `ylim`.
+  `"yname": {"dB": "Gain", "deg": "Phase"}` (flags: `--yname dB=Gain --yname deg=Phase`);
+  the same holds for `ylabel` and `ylim`.
+- `xlabel` and `ylabel` are complete labels: the ticks then show the data values without
+  an SI prefix, so write the unit of the data ("Output [V]"). Use them only when
+  `xname`/`yname` cannot say what you need.
+- In a CSV the first column is X and its header names the axis: `time`, `freq`,
+  `vin (V)`, `code`. Write the unit into the header, or pass `--xname` and `--xunit`.
 - Compare two runs in one plot with a trace that names its own file:
   `{"signal": "db20(out)", "label": "Post-layout", "input": "pex/ac1.ac"}`.
 - Data that is not in a file goes inline:
   `"data": {"x": [...], "xname": "Code", "signals": {"inl": {"y": [...], "unit": "LSB", "label": "INL"}}}`.
-- A result without a sweep (`dcop.dc`) has no curves; `vplot inspect` returns its values
-  under `scalars`.
+- A result without a sweep (`dcop.dc`, a stability margin, device operating points) has
+  no curves; `vplot inspect` returns its values under `scalars`, with `units` per field
+  for a struct and `properties` for the notes of the simulator.
 - Relative paths in a spec start at the spec file's directory; a spec on stdin starts at
   the working directory or at `--base-dir`.
 - Binary PSF cannot be read. Rerun Spectre with `-format psfascii`, or export CSV.

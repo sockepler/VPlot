@@ -7,7 +7,8 @@ Cadence Virtuoso、HSPICE、LTspiceなどのシミュレーション結果を素
 ## 特徴
 
 - **IEEE準拠のSI接頭辞表示** — 目盛りは数値のみ（0, 5, 10...）、単位接頭辞（n, u, m...）は軸ラベルに表示（例：`time [ns]`、`[mV]`）。ズーム時に自動更新。
-- **複数フォーマット対応** — CSV, VCSV (Virtuoso), PSF ASCII, TSV, DAT
+- **複数フォーマット対応** — CSV, VCSV (Virtuoso), Spectre PSF ASCII, TSV, DAT
+- **ヘッドレスコマンド** — `vplot render` / `inspect` / `schema` でディスプレイなしに図の出力と確認ができます（スクリプト・AI エージェント向け）
 - **CJK対応** — 中国語・日本語の信号名がレジェンド・ラベルに正しく表示
 - **サブプロット分割・結合** — 信号を右クリックで独立サブプロットに分割（Virtuoso風）、または結合
 - **信号削除** — 右クリックで個別の信号をビューから削除（Virtuoso風）
@@ -81,9 +82,15 @@ vplot examples/demo_waveform.vcsv
 | フォーマット | 拡張子 | ソース |
 |---|---|---|
 | CSV | `.csv` | LTspice, HSPICE, 汎用 |
-| VCSV | `.vcsv` | Cadence Virtuoso `selectResults()` |
-| PSF ASCII | `.psf` | Cadence `psf2csv` 出力 |
+| VCSV | `.vcsv` | Cadence Virtuoso ViVA のエクスポート、または下記の注釈付き CSV |
+| PSF ASCII | `.psf`, `.ac`, `.tran`, `.dc` | Spectre の `-format psfascii` 出力（内容で判別） |
 | テキスト | `.txt .dat .tsv` | タブ/スペース/カンマ区切り |
+
+1 列目が X です。X 軸のラベルは 1 列目の見出しから決まります。`time` は秒、`freq` は Hz、
+`vin (V)` や `vin [V]` は単位付き、`code` などその他の名前はそのまま表示します。
+見出し行のないファイルは `x, y1, y2, ...`（最後のコメント行 `# time vout` があればその名前）で読み込みます。
+`;` またはタブ区切りのファイルでは小数点にカンマを使えます。
+SI 接頭辞を付けない単位（単位なし、dB、deg、LSB、%）の軸は、目盛りの値をそのまま表示します。
 
 ### ツールバー
 
@@ -161,6 +168,15 @@ vplot render ac1.ac -o bode.svg -s 'db20(out)=Gain' -s 'phase(out)=Phase' --prev
 vplot render figures.json --json
 vplot schema
 ```
+
+### 1.3.0 の変更点
+
+- ヘッドレスコマンド `vplot render` / `inspect` / `schema` / `mcp` を追加しました。`vplot FILE --export OUT` は従来どおりです。
+- Spectre PSF ASCII（`ac1.ac`、`tran.tran`、`dcop.dc` など）と Virtuoso ViVA の VCSV を読み込めます。
+- CSV の X 軸ラベルは 1 列目の見出しになりました。以前は周波数以外の列をすべて `time [s]` と表示していました。
+- 単位なし、または dB・deg・LSB・% の軸は、自動ラベルのとき目盛りの値をそのまま表示します。以前はラベルに現れない SI スケールで割った値を表示していました。
+- 見出し行のない CSV でも 1 行目のデータを失いません。
+- Windows では `vplot` がコンソールコマンドになりました。コンソールなしで起動するには `vplotw` を使います。
 
 ## ライセンス
 
