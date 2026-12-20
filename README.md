@@ -85,8 +85,8 @@ vplot examples/demo_waveform.vcsv
 | Format | Extension | Source |
 |---|---|---|
 | CSV | `.csv` | LTspice, HSPICE, generic |
-| VCSV | `.vcsv` | Cadence Virtuoso `selectResults()` |
-| PSF ASCII | `.psf` | Cadence `psf2csv` export |
+| VCSV | `.vcsv` | Cadence Virtuoso ViVA export, or the annotated CSV described below |
+| PSF ASCII | `.psf`, `.ac`, `.tran`, `.dc` | Spectre results written with `-format psfascii`, recognised by content |
 | Text | `.txt .dat .tsv` | Tab/space/comma delimited |
 
 ### Toolbar
@@ -151,6 +151,38 @@ and appearance with options such as
 `--style open`, `--no-grid`, `--palette okabe-ito` and `--svg-text`.
 Run `vplot --help` for all options. The `vp` and `python -m vplot` entry points
 accept the same arguments.
+
+### Commands for scripts and agents
+
+These commands need no display and never import the GUI:
+
+```bash
+vplot inspect ac1.ac --json        # signals, units, ranges; DC operating-point values
+vplot render ac1.ac -o bode.svg -s 'db20(out)=Gain' -s 'phase(out)=Phase' --preview --json
+vplot render figures.json --json   # several figures from a JSON or YAML spec
+vplot schema                       # every spec key, as JSON Schema
+vplot mcp                          # the same two tools as an MCP stdio server
+```
+
+`render` uses the preset `lab` unless told otherwise: one plot per SVG file, 6.4 x 4.0 in,
+bold serif 12 pt (Times New Roman, Liberation Serif on Linux), 2.5 pt curves, a legend,
+English labels and at most 1 MB per file. A figure that breaks one of these rules is not
+written. `--preset ieee-single` or `ieee-double` gives the column styles without rules.
+With `--json`, stdout holds one JSON object: the written files with their labels and
+limits, or an error with a code and a hint. Exit codes: 0 success, 2 usage or spec,
+3 input, 4 figure rule, 5 output, 6 viewer without a display. YAML specs need PyYAML
+(`pip install "vplot[yaml]"`).
+
+Agent entry points: `skills/vplot/SKILL.md` (Claude Code skill; copy or link the
+`skills/vplot` directory into `~/.claude/skills/`) and `AGENTS.md`. Register the MCP
+server with `claude mcp add vplot -- vplot mcp`.
+
+From Python:
+
+```python
+from vplot.render import render_spec, inspect_path
+render_spec({"input": "ac1.ac", "output": "gain.svg", "traces": ["db20(out)=Gain"]})
+```
 
 ### Keyboard shortcuts
 

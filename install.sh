@@ -6,7 +6,7 @@
 set -e
 
 echo "╔══════════════════════════════════════╗"
-echo "║       VPlot Installer  v1.0.0       ║"
+echo "║       VPlot Installer  v1.2.0       ║"
 echo "╚══════════════════════════════════════╝"
 echo ""
 
@@ -34,14 +34,17 @@ if ! python3 -c "import tkinter" 2>/dev/null; then
     echo "  Arch:           sudo pacman -S tk"
     echo "  macOS:          brew install python3-tk"
     echo ""
-    exit 1
+    echo "  Installing anyway: the viewer needs tkinter, but the headless commands"
+    echo "  (vplot render / inspect / schema) work without it."
+    echo ""
+else
+    echo "[+] tkinter OK"
 fi
-echo "[+] tkinter OK"
 
 # Install
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 echo "[+] Installing VPlot from $SCRIPT_DIR ..."
-pip3 install --user "$SCRIPT_DIR"
+python3 -m pip install --user "$SCRIPT_DIR"
 
 # Verify the 'vp' command is accessible
 if command -v vp &>/dev/null; then

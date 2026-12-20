@@ -150,6 +150,18 @@ CLIでもIEEEの段幅では文字サイズ8 pt、線幅1 ptが既定値です�
 | `Ctrl+O` | ファイルを開く |
 | `Home` | 全軸オートスケール |
 
+### スクリプト・AI エージェント向けコマンド
+
+ディスプレイなしで動作し、GUI を読み込みません。詳細は `README.md` の
+"Commands for scripts and agents" と `skills/vplot/SKILL.md` を参照してください。
+
+```bash
+vplot inspect ac1.ac --json
+vplot render ac1.ac -o bode.svg -s 'db20(out)=Gain' -s 'phase(out)=Phase' --preview --json
+vplot render figures.json --json
+vplot schema
+```
+
 ## ライセンス
 
 MIT
