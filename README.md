@@ -7,7 +7,8 @@ Built for circuit designers who need to quickly inspect simulation results from 
 ## Features
 
 - **IEEE-style SI-prefix axes** — tick labels show plain numbers (0, 5, 10...); unit prefix (n, u, m...) goes into the axis label (e.g. `time [ns]`, `[mV]`). Auto-updates on zoom.
-- **Multi-format input** — CSV, VCSV (Virtuoso), PSF ASCII, TSV, DAT
+- **Multi-format input** — CSV, VCSV (Virtuoso), Spectre PSF ASCII, TSV, DAT
+- **Headless commands** — `vplot render`, `inspect` and `schema` write and check figures without a display, for scripts and AI agents
 - **CJK support** — Chinese / Japanese signal names render correctly in legends and labels
 - **Split / Merge subplots** — right-click any signal to split it into its own subplot (Virtuoso-style), or merge it back
 - **Delete signals** — right-click to remove individual signals from the view (Virtuoso-style)
@@ -23,7 +24,7 @@ Built for circuit designers who need to quickly inspect simulation results from 
 ### Linux
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/VPlot.git
+git clone https://github.com/sockepler/VPlot.git
 cd VPlot
 chmod +x install.sh
 ./install.sh
@@ -62,7 +63,8 @@ Launch with:
 vp
 ```
 
-Or double-click `vp.bat` if you prefer.
+Or double-click `VPlot.bat` in the source folder. `vp` and `vplot` are console commands;
+`vplotw` opens the viewer without a console window.
 
 ### From source (no install)
 
@@ -85,9 +87,15 @@ vplot examples/demo_waveform.vcsv
 | Format | Extension | Source |
 |---|---|---|
 | CSV | `.csv` | LTspice, HSPICE, generic |
-| VCSV | `.vcsv` | Cadence Virtuoso `selectResults()` |
-| PSF ASCII | `.psf` | Cadence `psf2csv` export |
+| VCSV | `.vcsv` | Cadence Virtuoso ViVA export, or the annotated CSV described below |
+| PSF ASCII | `.psf`, `.ac`, `.tran`, `.dc` | Spectre results written with `-format psfascii`, recognised by content |
 | Text | `.txt .dat .tsv` | Tab/space/comma delimited |
+
+The first column is X. Its header names the X axis: `time` and `freq` are in seconds and
+hertz, `vin (V)` or `vin [V]` carries its unit, and any other name such as `code` is drawn
+as it is. A file without a header row is read as `x, y1, y2, ...`, or with the names of its
+last comment line (`# time vout`). Files delimited by `;` or tabs may use decimal commas.
+An axis whose unit takes no SI prefix (none, dB, deg, LSB, %) keeps its plain tick values.
 
 ### Toolbar
 
@@ -152,6 +160,44 @@ and appearance with options such as
 Run `vplot --help` for all options. The `vp` and `python -m vplot` entry points
 accept the same arguments.
 
+### Commands for scripts and agents
+
+These commands need no display and never import the GUI:
+
+```bash
+vplot inspect ac1.ac --json        # signals, units, ranges; DC operating-point values
+vplot render ac1.ac -o bode.svg -s 'db20(out)=Gain' -s 'phase(out)=Phase' --preview --json
+vplot render figures.json --json   # several figures from a JSON or YAML spec
+vplot schema                       # every spec key, as JSON Schema
+vplot mcp                          # the same two tools as an MCP stdio server
+```
+
+Name the axes with `--xname Time --yname Output` (drawn as `Time [ns]`, `Output [mV]`; with
+several units `--yname dB=Gain --yname deg=Phase`). `--xlabel` and `--ylabel` take a complete
+label such as `Output [V]` and draw the plain values under it. `inspect` also prints the
+values of results without a sweep: operating points, device structs with units, and
+stability margins with their notes.
+
+`render` uses the preset `lab` unless told otherwise: one plot per SVG file, 6.4 x 4.0 in,
+bold serif 12 pt (Times New Roman, Liberation Serif on Linux), 2.5 pt curves, a legend,
+English labels and at most 1 MB per file. A figure that breaks one of these rules is not
+written. `--preset ieee-single` or `ieee-double` gives the column styles without rules.
+With `--json`, stdout holds one JSON object: the written files with their labels and
+limits, or an error with a code and a hint. Exit codes: 0 success, 2 usage or spec,
+3 input, 4 figure rule, 5 output, 6 viewer without a display. YAML specs need PyYAML
+(`pip install "vplot[yaml]"`).
+
+Agent entry points: `skills/vplot/SKILL.md` (Claude Code skill; copy or link the
+`skills/vplot` directory into `~/.claude/skills/`) and `AGENTS.md`. Register the MCP
+server with `claude mcp add vplot -- vplot mcp`.
+
+From Python:
+
+```python
+from vplot.render import render_spec, inspect_path
+render_spec({"input": "ac1.ac", "output": "gain.svg", "traces": ["db20(out)=Gain"]})
+```
+
 ### Keyboard shortcuts
 
 | Key | Action |
@@ -174,6 +220,23 @@ time, V(out+), V(out-), I(bias)
 1e-9, 0.6, 0.4, -1e-3
 ...
 ```
+
+## Changes in 1.3.0
+
+- New headless commands `vplot render`, `inspect`, `schema` and `mcp`, with `--json` output
+  and one exit code per failure class. `vplot FILE --export OUT` is unchanged.
+- Spectre PSF ASCII (`ac1.ac`, `tran.tran`, `dcop.dc`, ...) and Virtuoso ViVA VCSV are read.
+  AC results open in the viewer as `dB20(name)` and `phase(name)`.
+- The X axis of a CSV is labelled with the header of its first column. Before, every
+  column that was not a frequency was labelled `time [s]`; `Frequency` was drawn as `freq`.
+- An axis without an SI unit, or in dB, deg, LSB or %, keeps its plain tick values under an
+  automatic label. Before, the ticks were divided by an SI scale that the label did not
+  show (`Value`) or showed as `[mdB]`, `[kdeg]`.
+- A CSV without a header row keeps its first row; text cells no longer stop a load.
+- `vplot` is a console command on Windows; `vplotw` is the windowless launcher.
+- Python: `PlotStyle`, `PlotView`, `export_waveforms`, `render_waveforms` and
+  `apply_plot_style` keep their signatures. A label passed in `PlotView.xlabel` or
+  `ylabels` keeps the SI-scaled ticks as before; `PlotView.plain_ticks` switches them off.
 
 ## License
 

@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul 2>&1
 echo ======================================
-echo        VPlot Installer  v1.0.0
+echo        VPlot Installer  v1.3.0
 echo ======================================
 echo.
 
@@ -14,16 +14,15 @@ if errorlevel 1 (
 
 python -c "import tkinter" 2>nul
 if errorlevel 1 (
-    echo ERROR: tkinter not available. Reinstall Python with "tcl/tk" option checked.
-    pause
-    exit /b 1
+    echo WARNING: tkinter not available. The viewer needs it: reinstall Python with
+    echo          the "tcl/tk" option checked. The headless commands work without it.
 )
 
 echo [+] Installing VPlot ...
-pip install "%~dp0"
+python -m pip install --upgrade "%~dp0"
 if errorlevel 1 (
     echo.
-    echo Install failed. Try:  pip install --user "%~dp0"
+    echo Install failed. Try:  python -m pip install --user "%~dp0"
     pause
     exit /b 1
 )

@@ -22,8 +22,8 @@ from .export_dialog import ExportDialog
 from .parsers import load_file, WaveformData
 from .plotting import (
     LEGEND_LOCATIONS, PALETTE_CHOICES, SI_PREFIXES, LogDataError, PlotStyle, PlotView,
-    default_groups, export_waveforms, figure_minus, group_signals, render_waveforms,
-    apply_plot_style, refresh_axis_labels, si_format, signal_color,
+    default_groups, export_waveforms, figure_minus, group_signals, plain_tick_axes,
+    render_waveforms, apply_plot_style, refresh_axis_labels, si_format, signal_color,
     signal_indices, valid_limits,
 )
 
@@ -475,8 +475,10 @@ class WaveformViewer(tk.Tk):
     def _open_file(self):
         fp = filedialog.askopenfilename(
             title="Open Waveform File",
-            filetypes=[("All Supported","*.csv *.vcsv *.psf *.txt *.dat *.tsv"),
-                       ("CSV","*.csv"),("VCSV","*.vcsv"),("PSF","*.psf"),
+            filetypes=[("All Supported","*.csv *.vcsv *.psf *.txt *.dat *.tsv "
+                                        "*.tran *.ac *.dc *.noise"),
+                       ("CSV","*.csv"),("VCSV","*.vcsv"),
+                       ("PSF ASCII","*.psf *.tran *.ac *.dc *.noise"),
                        ("Text","*.txt *.dat *.tsv"),("All","*.*")],
         )
         if fp:
@@ -729,8 +731,11 @@ class WaveformViewer(tk.Tk):
 
     def _plot_view(self, preserve_zoom=True):
         visible = (name for name, checked in self.checked_signals.items() if checked.get())
+        groups = group_signals(self._signal_group, visible)
         return PlotView(
-            groups=group_signals(self._signal_group, visible),
+            groups=groups,
+            # an axis without an SI unit keeps its plain values when its label is edited
+            plain_ticks=plain_tick_axes(self.data, groups) if self.data else set(),
             signal_indices=self._signal_indices,
             labels={name: variable.get() for name, variable in self._label_vars.items()},
             xlabel=self._manual_xlabel, ylabels=self._manual_ylabels.copy(),
@@ -1012,7 +1017,7 @@ class WaveformViewer(tk.Tk):
         sig = getattr(self, "selected_measure_signal", None)
         if sig not in self.checked_signals or not self.checked_signals[sig].get():
             sig = next(name for name, checked in self.checked_signals.items() if checked.get())
-        y, x = self.data.signals[sig], self.data.x_data
+        y, x = self.data.signals[sig], self.data.signal_x.get(sig, self.data.x_data)
         length = min(len(x), len(y))
         x, y = x[:length], y[:length]
         xmin, xmax = self.axes[0].get_xlim()
