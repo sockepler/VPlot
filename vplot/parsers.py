@@ -83,6 +83,67 @@ def _numeric_columns(df):
     return df.dropna(how="all", axis=1)
 
 
+_HEADER_UNIT = (re.compile(r"(.+?)\s*\[\s*([^\[\]]*?)\s*\]"),     # "vin [V]"
+                re.compile(r"(.+?)\s+\(\s*([^()]*?)\s*\)"))       # "vin (V)", not "V(in)"
+
+
+def x_axis_from_header(column: str) -> tuple[str, str]:
+    """Return (label, unit) of the X axis for the header of the X column.
+
+    "vin (V)" and "vin [V]" name their unit.  Without one, "time" or "t" is in seconds and
+    a name with "freq" in hertz; any other name gets the unit infer_unit() finds, or none.
+    """
+    text = str(column).strip()
+    if not text or text.startswith("Unnamed:"):     # an empty header cell, as pandas names it
+        return "x", ""
+    for pattern in _HEADER_UNIT:
+        match = pattern.fullmatch(text)
+        if match:
+            return match.group(1).strip(), match.group(2)
+    lowered = text.lower()
+    if lowered in ("time", "t"):
+        return text, "s"
+    if "freq" in lowered or lowered == "f":
+        return text, "Hz"
+    return text, infer_unit(text)
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _split_cells(line: str, delim: str) -> list[str]:
+    cells = line.split() if delim == " " else line.split(delim)
+    return [cell.strip().strip('"') for cell in cells]
+
+
+def _headerless_names(head_lines, skip, delim):
+    """Column names for a file whose first row is data, or None when it has a header row.
+
+    The names come from the last comment line when it has one name per column, as written
+    by numpy.savetxt(header=...); otherwise they are x, y1, y2, ...
+    """
+    if skip >= len(head_lines):
+        return None
+    first = _split_cells(head_lines[skip].strip(), delim)
+    if not first or not all(_is_number(cell) for cell in first):
+        return None
+    for line in reversed(head_lines[:skip]):
+        text = line.strip().lstrip("#*!;").strip()
+        if not text:
+            continue
+        for names in (_split_cells(text, delim), text.split(), _split_cells(text, ",")):
+            if len(names) == len(first) and len(set(names)) == len(names) \
+                    and not all(_is_number(name) for name in names):
+                return names
+        break
+    return ["x", *(f"y{index}" for index in range(1, len(first)))]
+
+
 def parse_csv(filepath: str) -> WaveformData:
     path = Path(filepath)
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -102,11 +163,14 @@ def parse_csv(filepath: str) -> WaveformData:
             comment_char = prefix
             break
 
+    names = _headerless_names(head_lines, skip, delim)
     try:
         df = pd.read_csv(
             path,
             sep=delim,
             skiprows=skip,
+            header="infer" if names is None else None,
+            names=names,
             comment=comment_char,
             engine="python" if delim == " " else "c",
             skipinitialspace=True,
@@ -128,13 +192,7 @@ def parse_csv(filepath: str) -> WaveformData:
     x_col = df.columns[0]
     x_data = df[x_col].to_numpy(dtype=float)
 
-    x_label = x_col.lower()
-    x_unit = "s"
-    if "freq" in x_label:
-        x_unit = "Hz"
-        x_label = "freq"
-    else:
-        x_label = "time"
+    x_label, x_unit = x_axis_from_header(x_col)
 
     signals = {}
     signal_units = {}
@@ -151,7 +209,7 @@ def parse_csv(filepath: str) -> WaveformData:
         signals=signals,
         signal_units=signal_units,
         metadata={"source": str(path), "format": "CSV", "points": str(len(x_data)),
-                  "x_column": x_col},
+                  "x_column": x_col, "header": "file" if names is None else "generated"},
     )
 
 
@@ -231,9 +289,7 @@ def parse_vcsv(filepath: str) -> WaveformData:
             break
 
     metadata = {"source": str(path), "format": "VCSV"}
-    x_label = "time"
-    x_unit = "s"
-    x_label_override = None
+    x_axis = []
     signals_order: list[str] = []
     labels_list: list[str] = []
     per_signal_labels: dict[str, str] = {}
@@ -251,8 +307,7 @@ def parse_vcsv(filepath: str) -> WaveformData:
             kl_key = key_s.lower()
 
             if kl_key in ("x axis", "xaxis", "sweep", "x_axis"):
-                parts = val_s.split()
-                x_label_override = parts[0].lower() if parts else "time"
+                x_axis = val_s.split() or ["time"]
 
             elif kl_key in ("legend", "legends", "label", "labels",
                             "display", "display names", "signal labels"):
@@ -268,9 +323,6 @@ def parse_vcsv(filepath: str) -> WaveformData:
             if sig_s:
                 per_signal_labels[sig_s] = lbl_s
 
-    if x_label_override:
-        x_label = x_label_override
-
     data_text = "".join(all_lines[data_start:])
     df = pd.read_csv(io.StringIO(data_text), sep=",", skipinitialspace=True)
     df.columns = [str(c).strip().strip('"') for c in df.columns]
@@ -280,9 +332,14 @@ def parse_vcsv(filepath: str) -> WaveformData:
 
     x_col = df.columns[0]
     x_data = df[x_col].to_numpy(dtype=float)
-    if "freq" in x_col.lower():
-        x_unit = "Hz"
-        x_label = "freq"
+    x_label, x_unit = x_axis_from_header(x_col)
+    if len(x_axis) > 1:                 # ";; X Axis: vin V"
+        x_label, x_unit = x_axis[0].lower(), x_axis[1]
+    elif "freq" in x_col.lower():
+        x_label, x_unit = "freq", "Hz"
+    elif x_axis:
+        x_label = x_axis[0].lower()
+        x_unit = x_axis_from_header(x_axis[0])[1] or x_unit
 
     signals = {}
     signal_units = {}

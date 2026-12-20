@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Optional
 
 import matplotlib
@@ -42,6 +43,9 @@ SI_PREFIXES = (
     (1e-15, "f"), (1e-12, "p"), (1e-9, "n"), (1e-6, "u"),
     (1e-3, "m"), (1, ""), (1e3, "k"), (1e6, "M"), (1e9, "G"),
 )
+# Units that are never written with an SI prefix, and units that already carry one.
+_PLAIN_UNITS = frozenset(("deg", "degree", "degrees", "°", "%", "ppm", "bit", "bits"))
+_PREFIXED_UNIT = re.compile(r"[fpnuµμmkMGT](?:s|V|A|Hz|W|F|H|Ohm|Ω|J|C|S|m)")
 
 _CJK_PRIORITY = (
     "Microsoft YaHei", "Noto Sans CJK SC", "SimHei", "Yu Gothic",
@@ -85,6 +89,9 @@ class PlotView:
     ylims: dict[int, tuple[float, float]] = field(default_factory=dict)
     # Quantity per subplot, drawn as "Gain [dB]" with the SI prefix of the visible range.
     ynames: dict[int, str] = field(default_factory=dict)
+    # Axes ("x" or a subplot ID) whose tick values are drawn as they are, without the SI
+    # scale; for a complete label such as "Time [s]" that must hold for any range.
+    plain_ticks: set = field(default_factory=set)
 
 
 class LogDataError(ValueError):
@@ -122,6 +129,21 @@ def si_format(value: float, unit: str = "") -> str:
         return f"0 {unit}"
     scale, prefix = _best_si(value, value)
     return f"{value / scale:.4g} {prefix}{unit}"
+
+
+def takes_si_prefix(unit) -> bool:
+    """False for a missing unit, for dB, degrees, LSB, % and for units such as "ns"."""
+    text = str(unit or "").strip()
+    lowered = text.lower()
+    return bool(text) and not lowered.startswith(("db", "lsb")) \
+        and lowered not in _PLAIN_UNITS and not _PREFIXED_UNIT.fullmatch(text)
+
+
+def plain_tick_axes(data, groups) -> set:
+    """Return the axes ("x" or a subplot ID) of a view whose unit takes no SI prefix."""
+    axes = set() if takes_si_prefix(data.x_unit) else {"x"}
+    return axes | {gid for gid, names in groups.items()
+                   if names and not takes_si_prefix(data.signal_units.get(names[0], ""))}
 
 
 def _best_si(vmin, vmax):
@@ -219,32 +241,42 @@ def _trace_data(data, view, style):
     return traces
 
 
-def _format_axis(axis, limits, minus):
+def _format_axis(axis, limits, minus, plain=False):
     if axis.get_scale() == "log":
         axis.set_major_formatter(LogFormatterMathtext(base=10, labelOnlyBase=True))
         prefix = ""
     else:
-        scale, prefix = _best_si(*limits)
+        scale, prefix = (1.0, "") if plain else _best_si(*limits)
         axis.set_major_formatter(SIAxisFormatter(scale, minus))
     return prefix
 
 
 def refresh_axis_labels(axes, data, view, style):
-    """Update SI formatting and labels from the actual displayed limits."""
+    """Update SI formatting and labels from the actual displayed limits.
+
+    Tick values are divided by the SI scale of the visible range and the prefix goes into
+    the automatic label ("time [ns]").  An axis keeps its plain values when it is listed in
+    view.plain_ticks, or when its label is automatic and its unit takes no prefix (none,
+    dB, deg, LSB, %), because nothing would show the scale.  A label given in view.xlabel
+    or view.ylabels does not switch the scale off: the caller writes the prefix.
+    """
     if not axes:
         return
     font = _font(style, style.font_size)
     minus = figure_minus(font)
     shared_x, bottom = axes[0], axes[-1]
-    prefix = _format_axis(shared_x.xaxis, shared_x.get_xlim(), minus)
+    plain = getattr(view, "plain_ticks", ())
+    prefix = _format_axis(shared_x.xaxis, shared_x.get_xlim(), minus, "x" in plain or (
+        view.xlabel is None and not takes_si_prefix(data.x_unit)))
     xlabel = data.x_label
     if data.x_unit:
         xlabel += f" [{prefix}{data.x_unit}]"
     bottom.set_xlabel(xlabel if view.xlabel is None else view.xlabel,
                       fontproperties=font, color="#222222", labelpad=6)
     for ax, (gid, names) in zip(axes, view.groups.items()):
-        prefix = _format_axis(ax.yaxis, ax.get_ylim(), minus)
         unit = data.signal_units.get(names[0], "")
+        prefix = _format_axis(ax.yaxis, ax.get_ylim(), minus, gid in plain or (
+            gid not in view.ylabels and not takes_si_prefix(unit)))
         ylabel = f"[{prefix}{unit}]" if unit else "Value"
         quantity = getattr(view, "ynames", {}).get(gid)
         if quantity:

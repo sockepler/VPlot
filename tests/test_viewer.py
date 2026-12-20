@@ -165,7 +165,7 @@ class ViewerTest(unittest.TestCase):
             ax, = app.axes
             self.assertEqual(ax.get_xscale(), "log")
             self.assertEqual(ax.get_yscale(), "log")
-            self.assertEqual(ax.get_xlabel(), "freq [Hz]")
+            self.assertEqual(ax.get_xlabel(), "frequency [Hz]")     # the column name
             self.set_range("x", "0", "100k")
             self.assertIn("positive", app._status_label.cget("text"))
             self.assertEqual(ax.get_xlim(), (100, 100000))
@@ -198,6 +198,28 @@ class ViewerTest(unittest.TestCase):
             self.assertEqual(len(app.crosshair_lines), 2)
             self.assertEqual(ax.get_xlim(), (100, 100000))
             np.testing.assert_array_equal(app.fig.get_size_inches(), size)
+
+    def test_csv_x_label_is_the_column_name(self):
+        app = self.app
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "inl.csv"
+            path.write_text("code,inl\n" + "".join(f"{n},{n % 5 - 2}\n" for n in range(0, 4096, 32)))
+            app.open_path(str(path))
+            app.update()
+            ax, = app.axes
+            self.assertEqual((ax.get_xlabel(), ax.get_ylabel()), ("code", "Value"))
+            self.assertEqual(ax.xaxis.get_major_formatter().scale, 1.0)     # 4000, not "4"
+            app._xlabel_var.set("Output code")
+            app._apply_xlabel()
+            app.update()
+            ax, = app.axes
+            self.assertEqual(ax.get_xlabel(), "Output code")
+            self.assertEqual(ax.xaxis.get_major_formatter().scale, 1.0)     # still plain
+            path.write_text("vin (V),V(out)\n0,0\n0.0005,0.0009\n0.001,0.0018\n")
+            app.open_path(str(path))
+            app.update()
+            ax, = app.axes
+            self.assertEqual((ax.get_xlabel(), ax.get_ylabel()), ("vin [mV]", "[mV]"))
 
     def test_controls_visible_at_minimum_window_size(self):
         app = self.app

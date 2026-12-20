@@ -148,13 +148,18 @@ _FIGURE_PROPERTIES = {
     "svg_text": {"type": "boolean", "description":
                  "Keep SVG text as text. Default false: text becomes outlines, so the file "
                  "looks the same on a host without the font."},
-    "xlabel": {"type": "string", "description": "Complete X label; switches off the SI prefix."},
+    "xlabel": {"type": "string", "description":
+               "Complete X label such as \"Time [s]\"; the tick values are then the data "
+               "values, without an SI prefix. Prefer xname."},
     "ylabel": {"type": ["string", "object"], "description":
-               "Complete Y label; switches off the SI prefix. " + _BY_UNIT},
+               "Complete Y label; the tick values are then the data values, without an SI "
+               "prefix. Prefer yname. " + _BY_UNIT},
     "xname": {"type": "string", "description":
-              "X quantity, drawn as \"Time [ns]\" with the SI prefix of the visible range."},
+              "X quantity, drawn as \"Time [ns]\": the unit gets the SI prefix of the "
+              "visible range and the tick values are scaled to match. Units that take no "
+              "prefix (none, dB, deg, LSB, %) keep their values."},
     "yname": {"type": ["string", "object"], "description":
-              "Y quantity, drawn as \"Gain [dB]\". " + _BY_UNIT},
+              "Y quantity, drawn as \"Gain [dB]\" or \"Output [mV]\". " + _BY_UNIT},
     "xunit": {"type": "string"},
     "yunit": {"type": "string", "description": "Unit for traces without one of their own."},
     "xlim": _PAIR,
@@ -321,12 +326,6 @@ def _inline(spec, where):
 
 def _x_axis(data):
     """Return the default (quantity, unit) of the X axis."""
-    column = data.metadata.get("x_column")
-    if column is not None and not re.match(r"(time|t|freq\w*)\b", column.strip(), re.I) \
-            and "freq" not in column.lower():
-        # parse_csv labels every non-frequency column "time [s]"; keep the header instead.
-        named = re.fullmatch(r"\s*(.*?)\s*[\[(]\s*([^\])]*?)\s*[\])]\s*", column)
-        return (named.group(1), named.group(2)) if named else (column.strip(), "")
     return {"time": "Time", "freq": "Frequency"}.get(data.x_label, data.x_label), data.x_unit
 
 
@@ -546,10 +545,13 @@ def _render_figure(figure, where, base_dir, read, warnings):
         height = float(figure.get("height_in") or preset.get("height_in")
                        or publication_height(width, len(file_panels)))
         view = PlotView(groups={}, signal_indices={}, xlabel=figure.get("xlabel"), xlim=xlim)
+        if view.xlabel is not None:         # a complete label holds for the plain values
+            view.plain_ticks.add("x")
         for gid, (unit, panel) in enumerate(zip(file_units, file_panels)):
             view.groups[gid] = [trace["key"] for trace in panel]
             if unit in ylabels:
                 view.ylabels[gid] = str(ylabels[unit])
+                view.plain_ticks.add(gid)
             if unit in ynames:
                 view.ynames[gid] = str(ynames[unit])
             if unit in ylims:
@@ -772,8 +774,8 @@ def inspect_path(path, input_format=None):
     result.update(
         format=data.metadata.get("format"),
         x={"name": xname, "unit": xunit, "points": len(x), "range": _span(x),
-           "spacing": "log" if _log_spaced(x) else "linear" if uniform else
-                      "irregular" if increasing else "not increasing"},
+           "spacing": "log" if _log_spaced(x) else
+                      "linear" if uniform else "irregular" if increasing else "not increasing"},
         signals=[],
     )
     if data.metadata.get("truncated"):

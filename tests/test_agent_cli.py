@@ -18,8 +18,9 @@ from unittest.mock import patch
 import numpy as np
 
 from vplot.cli import main
-from vplot.parsers import WaveformData, load_file, read_psf_ascii
-from vplot.plotting import PlotStyle, PlotView, export_waveforms
+from vplot.parsers import WaveformData, load_file, read_psf_ascii, x_axis_from_header
+from vplot.plotting import (PlotStyle, PlotView, default_groups, export_waveforms,
+                            group_signals, plain_tick_axes, takes_si_prefix)
 from vplot.render import (
     LAB_FONTS, SPEC_SCHEMA, InputError, RuleError, UsageError, _envelope, _validate,
     inspect_path, render_spec,
@@ -88,6 +89,10 @@ def spectre_dcop(path):
         '"I" FLOAT DOUBLE PROP(', '"units" "A"', '"key" "branch"', ")",
         "VALUE", '"VDD:p" "I" -5.000000000000000e-05 PROP(', '"units" "A"', ")",
         '"out" "V" 1.000000000000000e+00', "END", ""]))
+
+
+def tick_scale(axis):
+    return axis.get_major_formatter().scale
 
 
 class AgentCliTest(unittest.TestCase):
@@ -199,6 +204,84 @@ class AgentCliTest(unittest.TestCase):
                          {39})
         with self.assertRaisesRegex(ValueError, "no sweep"):
             load_file(str(self.dir / "dcop.dc"))
+
+    def test_csv_x_axis_follows_the_header(self):
+        for header, expected in {
+                "time": ("time", "s"), "t": ("t", "s"), "Time (ns)": ("Time", "ns"),
+                "freq": ("freq", "Hz"), "Frequency [MHz]": ("Frequency", "MHz"),
+                "vin (V)": ("vin", "V"), "V(in)": ("V(in)", "V"), "code": ("code", ""),
+                "Temperature [°C]": ("Temperature", "°C"), "": ("x", ""),
+                "Unnamed: 0": ("x", "")}.items():
+            with self.subTest(header=header):
+                self.assertEqual(x_axis_from_header(header), expected)
+        code = self.dir / "code.csv"
+        code.write_text("code,inl\n" + "".join(f"{n},{1e-3 * (n % 7)}\n" for n in range(0, 4096, 64)))
+        data = load_file(str(code))
+        self.assertEqual((data.x_label, data.x_unit), ("code", ""))
+        groups = group_signals(default_groups(data), data.signals)
+        figure = export_waveforms(io.BytesIO(), data, PlotView(groups, {"inl": 0}), PlotStyle(),
+                                  width=6, height=4, fmt="png")
+        axis = figure.axes[0]                 # no unit: the values are drawn as they are
+        self.assertEqual((axis.get_xlabel(), axis.get_ylabel()), ("code", "Value"))
+        self.assertEqual((tick_scale(axis.xaxis), tick_scale(axis.yaxis)), (1.0, 1.0))
+        self.assertEqual(plain_tick_axes(data, groups), {"x", 0})
+
+        bare = self.dir / "bare.dat"          # no header row: the first row is data
+        bare.write_text("0 1.0 5\n1e-9 2.0 6\n2e-9 3.0 7\n")
+        data = load_file(str(bare))
+        self.assertEqual((list(data.signals), data.x_label, len(data.x_data)), (["y1", "y2"], "x", 3))
+        np.testing.assert_allclose(data.signals["y1"], [1.0, 2.0, 3.0])
+        bare.write_text("# written by a script\n# time vout\n0 1.0\n1e-9 2.0\n")
+        data = load_file(str(bare))           # numpy.savetxt(header="time vout")
+        self.assertEqual((list(data.signals), data.x_label, data.x_unit, len(data.x_data)),
+                         (["vout"], "time", "s", 2))
+        noted = self.dir / "noted.vcsv"
+        noted.write_text(";; X Axis: vin V\nvin,vout\n0,0\n0.5,0.9\n1,1.8\n")
+        data = load_file(str(noted))
+        self.assertEqual((data.x_label, data.x_unit), ("vin", "V"))
+        data = load_file(str(DEMO))
+        self.assertEqual((data.x_label, data.x_unit), ("time", "s"))
+
+    def test_tick_values_follow_the_label(self):
+        for unit, expected in {"V": True, "A": True, "Hz": True, "s": True, "Ohm": True,
+                               "": False, "dB": False, "dBm": False, "deg": False, "Deg": False,
+                               "LSB": False, "%": False, "ns": False, "mV": False,
+                               "MHz": False}.items():
+            with self.subTest(unit=unit):
+                self.assertEqual(takes_si_prefix(unit), expected)
+        x = np.array([0, 1e-9, 2e-9, 3e-9])
+        data = WaveformData(x, "Time", "s", {"v": np.array([1e-3, 2e-3, 1.5e-3, 3e-3]),
+                                             "ripple": np.array([0.01, 0.02, 0.015, 0.03])},
+                            {"v": "V", "ripple": "dB"})
+
+        def axes(view):
+            return export_waveforms(io.BytesIO(), data, view, PlotStyle(), width=6, height=4,
+                                    fmt="png").axes
+
+        ax_v, ax_db = axes(PlotView({0: ["v"], 1: ["ripple"]}, {"v": 0, "ripple": 1}))
+        self.assertEqual((ax_db.get_xlabel(), ax_v.get_ylabel(), ax_db.get_ylabel()),
+                         ("Time [ns]", "[mV]", "[dB]"))
+        self.assertEqual([tick_scale(ax_v.xaxis), tick_scale(ax_v.yaxis), tick_scale(ax_db.yaxis)],
+                         [1e-9, 1e-3, 1.0])
+        # a label written by the caller keeps the SI scale, as in VPlot 1.2.0 ...
+        (ax,) = axes(PlotView({0: ["v"]}, {"v": 0}, xlabel="Time [ns]", ylabels={0: "Out [mV]"}))
+        self.assertEqual([tick_scale(ax.xaxis), tick_scale(ax.yaxis)], [1e-9, 1e-3])
+        # ... unless the view asks for the plain values
+        (ax,) = axes(PlotView({0: ["v"]}, {"v": 0}, xlabel="Time [s]", ylabels={0: "Out [V]"},
+                              plain_ticks={"x", 0}))
+        self.assertEqual([tick_scale(ax.xaxis), tick_scale(ax.yaxis)], [1.0, 1.0])
+
+        spec = {"output": str(self.out("plain.svg")), "svg_text": True, "data": {
+            "x": x.tolist(), "xname": "Time", "xunit": "s",
+            "signals": {"v": {"y": [1e-3, 2e-3, 1.5e-3, 3e-3], "unit": "V"}}}}
+        (item,) = render_spec({**spec, "xlabel": "Time [s]", "ylabel": "Output [V]"})["outputs"]
+        svg = Path(item["path"]).read_text()
+        self.assertEqual((item["xlabel"], item["panels"][0]["ylabel"]), ("Time [s]", "Output [V]"))
+        self.assertIn(">0.002<", svg)                       # not "2" under a label in volts
+        self.assertIn(">2e\u221209<", svg)
+        (item,) = render_spec({**spec, "yname": "Output"})["outputs"]
+        self.assertEqual((item["xlabel"], item["panels"][0]["ylabel"]), ("Time [ns]", "Output [mV]"))
+        self.assertIn(">2<", Path(item["path"]).read_text())
 
     def test_virtuoso_vcsv_and_csv_errors(self):
         vcsv = self.dir / "viva.vcsv"
@@ -321,7 +404,7 @@ class AgentCliTest(unittest.TestCase):
         code, result = cli_json("render", "-", stdin=json.dumps(inline))
         self.assertEqual(code, 0, result)
         self.assertEqual((result["outputs"][0]["xlabel"], result["outputs"][0]["panels"][0]["ylabel"]),
-                         ("Code", "INL [mLSB]"))
+                         ("Code", "INL [LSB]"))       # LSB takes no SI prefix
         try:
             import yaml  # noqa: F401
         except ImportError:
